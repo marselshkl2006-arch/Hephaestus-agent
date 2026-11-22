@@ -24,6 +24,8 @@ pub mod subagent;
 pub mod md_skills;
 pub mod search_tools;
 pub mod db_universal;
+pub mod vision_tools;
+pub mod computer_tools;
 
 use file_tools::*;
 use bash_tool::BashTool;
@@ -127,28 +129,28 @@ impl ToolRegistry {
         }
     }
 
-    pub fn register(&self, name: &str, tool: Arc<dyn Tool>) {
+    /// Publish exactly one implementation for each public tool name.
+    /// A duplicate used to silently replace an already registered tool.
+    pub fn register(&self, name: &str, tool: Arc<dyn Tool>) -> bool {
+        if name != tool.name() {
+            crate::logging_system::get_logger().warning(
+                &format!("tool '{name}' rejected: implementation declares '{}'", tool.name()),
+                None,
+            );
+            return false;
+        }
         let mut tools = match self.tools.write() {
             Ok(t) => t,
-            Err(_) => return,
+            Err(_) => return false,
         };
-        if let Some(existing) = tools.get(name) {
-            if existing.schema_version() != tool.schema_version() {
-                // Не eprintln! — регистрация тоже может случиться уже
-                // после входа в TUI (напр. hot-reload набора инструментов
-                // в будущем), безопаснее сразу писать через файловый лог.
-                crate::logging_system::get_logger().warning(
-                    &format!(
-                        "инструмент '{}' переопределён с другой версией схемы ({} -> {})",
-                        name,
-                        existing.schema_version(),
-                        tool.schema_version()
-                    ),
-                    None,
-                );
-            }
+        if tools.contains_key(name) {
+            crate::logging_system::get_logger().warning(
+                &format!("tool '{name}' rejected: name is already registered"), None,
+            );
+            return false;
         }
         tools.insert(name.to_string(), tool);
+        true
     }
 
     /// Убрать инструмент из реестра (используется /mcp reload перед
@@ -254,13 +256,14 @@ impl SharedToolRegistry {
 
     /// Динамическая регистрация ПОСЛЕ сборки реестра — так в общий набор
     /// попадают инструменты с MCP-серверов (см. src/mcp.rs).
-    pub fn register(&self, name: &str, tool: Arc<dyn Tool>) {
+    pub fn register(&self, name: &str, tool: Arc<dyn Tool>) -> bool {
         if let Some(registry) = self.0.get() {
-            registry.register(name, tool);
+            registry.register(name, tool)
         } else {
             crate::logging_system::warning(
                 &format!("register('{}') до инициализации реестра — проигнорировано", name),
             );
+            false
         }
     }
 
@@ -405,6 +408,43 @@ pub fn create_tools(env: ToolsEnv) -> SharedToolRegistry {
     registry.register("secret_delete", Arc::new(secret_store::SecretDeleteTool::new()));
 
     registry.register("ask_user", Arc::new(ask_user::AskUserTool::new()));
+
+    // Зрение: камера и экран. Захват — блокирующий, внутри инструментов
+    // уходит в spawn_blocking; доступ спрашивается через PermissionManager.
+    registry.register("camera_list", Arc::new(vision_tools::CameraListTool));
+    registry.register(
+        "camera_capture",
+        Arc::new(vision_tools::CameraCaptureTool::new(permissions.clone())),
+    );
+    registry.register("screen_list", Arc::new(vision_tools::ScreenListTool));
+    registry.register(
+        "screen_capture",
+        Arc::new(vision_tools::ScreenCaptureTool::new(permissions.clone())),
+    );
+
+    // Computer use: мышь и клавиатура (enigo). Разрешения — отдельно для
+    // мыши и клавиатуры, чтобы «всегда» не выдавало сразу всё.
+    registry.register("computer_info", Arc::new(computer_tools::ComputerInfoTool));
+    registry.register(
+        "mouse_move",
+        Arc::new(computer_tools::MouseMoveTool::new(permissions.clone())),
+    );
+    registry.register(
+        "mouse_click",
+        Arc::new(computer_tools::MouseClickTool::new(permissions.clone())),
+    );
+    registry.register(
+        "mouse_scroll",
+        Arc::new(computer_tools::MouseScrollTool::new(permissions.clone())),
+    );
+    registry.register(
+        "type_text",
+        Arc::new(computer_tools::TypeTextTool::new(permissions.clone())),
+    );
+    registry.register(
+        "press_keys",
+        Arc::new(computer_tools::PressKeysTool::new(permissions.clone())),
+    );
 
     registry.register("diagram", Arc::new(diagram_tool::DiagramTool::new()));
     registry.register("verify_result", Arc::new(result_verifier::VerifyResultTool::new()));

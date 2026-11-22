@@ -25,6 +25,18 @@ pub const KEEP_HEAD: usize = 4_000;
 /// Хвост вывода, остающийся в контексте (конец часто важнее — итоги).
 pub const KEEP_TAIL: usize = 2_000;
 
+/// Only these tools are side-effect free and therefore safe to run alongside
+/// other calls from the same model response. Everything else is serialized in
+/// model order: a conservative default prevents write→read and git/db races.
+pub fn can_run_in_parallel(name: &str) -> bool {
+    matches!(
+        name,
+        "file_read" | "file_exists" | "glob" | "grep" | "web_fetch" | "web_search"
+            | "db_connections" | "todo_read" | "skill_list" | "skill_find"
+            | "background_status" | "background_list" | "agent_status" | "agent_result"
+    )
+}
+
 /// Детектор зацикливания в рамках ОДНОГО хода (`Agent::chat`). Кросс-ход
 /// не считает: модель вправе повторить вызов в новом ходе после анализа.
 pub struct DoomLoopDetector {
@@ -141,6 +153,15 @@ mod tests {
         // Один другой вызов разрывает серию — следующий идентичный `a` снова ок.
         assert!(d.check("bash", &b).is_ok());
         assert!(d.check("bash", &a).is_ok());
+    }
+
+    #[test]
+    fn only_known_reads_are_parallel_safe() {
+        assert!(can_run_in_parallel("file_read"));
+        assert!(can_run_in_parallel("grep"));
+        assert!(!can_run_in_parallel("file_write"));
+        assert!(!can_run_in_parallel("bash"));
+        assert!(!can_run_in_parallel("db_query"));
     }
 
     #[test]

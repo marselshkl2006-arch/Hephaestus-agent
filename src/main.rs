@@ -1,36 +1,38 @@
-mod llm;
-mod tools;
+mod diagram_tools;
 mod goal_mode;
+mod llm;
+mod logging_system;
+mod memory_tools;
+mod repl;
+mod security;
+mod session;
+mod session_store;
 mod skill_learner;
+mod telegram_bot;
+mod tools;
+// Голосовые примитивы вынесены в отдельный крейт `hephaestus-voice`
+// (Cargo workspace). Реэкспорт сохраняет старые пути `crate::tts` /
+// `crate::wake_word`, которыми пользуются voice_worker.rs и repl.rs.
+pub use hephaestus_voice::{tts, wake_word};
 mod voice_interface;
 pub mod voice_worker;
-pub mod tts;
-pub mod wake_word;
-mod repl;
-mod session_store;
-mod session;
-mod telegram_bot;
-mod security;
-mod logging_system;
-mod diagram_tools;
-mod memory_tools;
 
-// --- Итерация 5 (см. STATUS_RU.md): модули существовали в src/*.rs с
+// --- Модули, которые существуют в src/*.rs с
 // самого начала миграции, но не были подключены ни через `mod`, ни через
 // ToolRegistry — были мёртвым кодом. Обёртки под Tool trait — в
 // src/extra_tools.rs.
+mod confirmation;
 mod cron_tools;
 mod database_tools;
 mod docker_tools;
+mod error_handler;
+mod extra_tools;
 mod github_tools;
+mod hephaestus_logo;
 mod http_tools;
 mod notebook_tools;
 mod ocr_tool;
 mod task_tools;
-mod extra_tools;
-mod confirmation;
-mod hephaestus_logo;
-mod error_handler;
 
 // --- Итерация 6 (продолжение STATUS_RU.md): vector_search, repomap,
 // model_detector, monitoring, package_tools, project_analyzer — новые
@@ -90,15 +92,15 @@ mod integration_tests;
 //     же случай, что streaming_tool_calling.rs выше, который тоже не
 //     встроен в главный цикл по этой причине).
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::Instant;
 use tokio::sync::Mutex;
 
 use futures_util::future::join_all;
 
-use llm::{LLMClient, LLMConfig, LLMMessage, ToolUseBlock, create_llm_client};
-use tools::{SharedToolRegistry, ToolResult, ToolsEnv, create_tools};
+use llm::{create_llm_client, LLMClient, LLMConfig, LLMMessage, ToolUseBlock};
+use tools::{create_tools, SharedToolRegistry, ToolResult, ToolsEnv};
 
 type ToolHook = Box<dyn Fn(&str, &serde_json::Value, bool, &str) + Send + Sync>;
 
@@ -235,7 +237,9 @@ impl Metrics {
             self.total_tokens.load(Ordering::Relaxed),
             self.tool_calls.load(Ordering::Relaxed),
             self.tool_errors.load(Ordering::Relaxed),
-            logging_system::get_logger().get_log_file_path("main").display(),
+            logging_system::get_logger()
+                .get_log_file_path("main")
+                .display(),
         )
     }
 }
@@ -350,7 +354,8 @@ impl Agent {
         let engine = Arc::new(permissions::PermissionEngine::new(permission_rules));
         permissions.set_engine(engine.clone());
         // БД-подключения ([databases.NAME] из config.toml) или пустой набор.
-        let databases = Arc::new(databases.unwrap_or_else(tools::db_universal::DbConnections::empty));
+        let databases =
+            Arc::new(databases.unwrap_or_else(tools::db_universal::DbConnections::empty));
         let todos = Arc::new(todo_tools::TodoBoard::new());
         let llm_config = config.clone();
         // Суб-агенты: фабрика создаётся здесь, чтобы ToolsEnv мог
@@ -386,7 +391,8 @@ impl Agent {
         // решение recovery (шаг «надёжности»): штатно ли завершился
         // прошлый процесс и продолжать ли ту же сессию.
         let state = state_db::StateDb::open_default();
-        let (session, recovery_notice) = recover_session(&state, config.provider.as_str(), &config.model);
+        let (session, recovery_notice) =
+            recover_session(&state, config.provider.as_str(), &config.model);
         let snapshots = std::sync::Arc::new(snapshots::SnapshotManager::new(workdir.get()));
         // AUDIT TRAIL разрешений в state.db (таблица permission_log).
         engine.set_audit(state.clone());
@@ -431,7 +437,11 @@ impl Agent {
         let sub_session;
         Self {
             llm: create_llm_client(runner.cfg.clone()),
-            tools: runner.registry.get().cloned().expect("реестр привязан при старте"),
+            tools: runner
+                .registry
+                .get()
+                .cloned()
+                .expect("реестр привязан при старте"),
             messages: Arc::new(Mutex::new(Vec::new())),
             max_iterations: 50,
             auto_approve: true, // суб-агент автономен; опасное всё равно спросит человека
@@ -536,7 +546,12 @@ impl Agent {
         drop(messages);
 
         let secs = self.started.elapsed().as_secs();
-        let uptime = format!("{:02}:{:02}:{:02}", secs / 3600, (secs % 3600) / 60, secs % 60);
+        let uptime = format!(
+            "{:02}:{:02}:{:02}",
+            secs / 3600,
+            (secs % 3600) / 60,
+            secs % 60
+        );
 
         let mut out = format!(
             "⏱ Сессия: {} | Провайдер: {}/{}\nТокены (счётчик): {} | LLM вызовов: {} (ошибок {})\nИнструментов вызывано: {} (ошибок {})\nСообщений в контексте: {} (~{} симв., ~{} токенов)\n📥 Очередь ходов: {}\n🤖 Суб-агентов активно: {}",
@@ -560,7 +575,11 @@ impl Agent {
 
         // get_dashboard возвращает ToolResult — достаём текст.
         let dash = self.monitoring.get_dashboard();
-        let dash_text = if dash.success { dash.output } else { String::new() };
+        let dash_text = if dash.success {
+            dash.output
+        } else {
+            String::new()
+        };
         if !dash_text.trim().is_empty() {
             let lines: Vec<&str> = dash_text.lines().take(25).collect();
             out.push_str("\n\n📊 Мониторинг:\n");
@@ -575,8 +594,12 @@ impl Agent {
         out
     }
 
-
-    pub async fn chat(&mut self, user_input: &str, _max_iterations: usize, _auto_approve: bool) -> String {
+    pub async fn chat(
+        &mut self,
+        user_input: &str,
+        _max_iterations: usize,
+        _auto_approve: bool,
+    ) -> String {
         // WATCHDOG: ход начался — живость подтверждена (важно для
         // suspended-пауз TUI во время sudo/ask_user: тик отрисовки стоит,
         // но процесс жив).
@@ -615,7 +638,8 @@ impl Agent {
             // накопленное сохранено (история пишется инкрементально).
             if interrupt_guard.is_interrupted() {
                 logging_system::info("[interrupt] ход прерван пользователем (Esc)");
-                return "⏹️ Ход прерван (Esc). Часть работы до прерывания сохранена в истории.".to_string();
+                return "⏹️ Ход прерван (Esc). Часть работы до прерывания сохранена в истории."
+                    .to_string();
             }
             if self.debug {
                 // ИСПРАВЛЕНО: было `eprintln!` — в TUI-режиме (repl.rs,
@@ -659,14 +683,21 @@ impl Agent {
             let mut extras = system_prompt::EnvExtras::default();
             if wd_path.join(".git").exists() {
                 let run = |a: &[&str]| -> Option<String> {
-                    std::process::Command::new("git").args(a).current_dir(&wd_path)
-                        .output().ok().filter(|o| o.status.success())
+                    std::process::Command::new("git")
+                        .args(a)
+                        .current_dir(&wd_path)
+                        .output()
+                        .ok()
+                        .filter(|o| o.status.success())
                         .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
                 };
                 extras.git_branch = run(&["branch", "--show-current"])
-                    .map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
                 if let Some(st) = run(&["status", "--porcelain"]) {
-                    extras.dirty_files = st.lines().filter(|l| !l.trim().is_empty())
+                    extras.dirty_files = st
+                        .lines()
+                        .filter(|l| !l.trim().is_empty())
                         .take(5)
                         .map(|l| l.get(3..).unwrap_or(l).trim().to_string())
                         .collect();
@@ -691,7 +722,11 @@ impl Agent {
             if let Some(t) = self.todos.context_hint() {
                 hints.push(t);
             }
-            let hints_joined = if hints.is_empty() { None } else { Some(hints.join("\n")) };
+            let hints_joined = if hints.is_empty() {
+                None
+            } else {
+                Some(hints.join("\n"))
+            };
             let system_prompt = system_prompt::build(
                 &wd_path,
                 self.llm_provider_name,
@@ -772,7 +807,9 @@ impl Agent {
                                         consecutive_empty, self.llm_provider_name, self.llm_model_name
                                     );
                                     logging_system::get_logger().log_llm_error(
-                                        &self.llm_model_label, "chat", &raw,
+                                        &self.llm_model_label,
+                                        "chat",
+                                        &raw,
                                     );
                                     return raw;
                                 }
@@ -787,7 +824,9 @@ impl Agent {
                             self.metrics.llm_errors.fetch_add(1, Ordering::Relaxed);
                             // ПРЕРЫВАНИЕ (Esc): никакой ретрай/компресс —
                             // пользователь явно сказал «стоп».
-                            if interrupt_guard.is_interrupted() || msg.contains("прервано пользователем") {
+                            if interrupt_guard.is_interrupted()
+                                || msg.contains("прервано пользователем")
+                            {
                                 logging_system::info("[interrupt] ход прерван во время LLM-вызова");
                                 return "⏹ Прервано (Esc).".to_string();
                             }
@@ -797,7 +836,8 @@ impl Agent {
                             // цикл "сжали — всё равно не влезло" крутится
                             // бесконечно. compress_context_if_needed сам
                             // синхронизирует канонический транскрипт в БД.
-                            if category.llm_policy() == crate::error_handler::Policy::CompressAndRetry
+                            if category.llm_policy()
+                                == crate::error_handler::Policy::CompressAndRetry
                                 && !compressed_this_turn
                             {
                                 logging_system::warning(
@@ -810,14 +850,22 @@ impl Agent {
                                 attempt = 0; // свежий бюджет попыток после сжатия
                                 continue;
                             }
-                            if attempt >= 3 || category.llm_policy() == crate::error_handler::Policy::FailFast {
+                            if attempt >= 3
+                                || category.llm_policy() == crate::error_handler::Policy::FailFast
+                            {
                                 logging_system::get_logger().log_llm_error(
-                                    &self.llm_model_label, "chat", &msg,
+                                    &self.llm_model_label,
+                                    "chat",
+                                    &msg,
                                 );
                                 drop(messages);
-                                return format!("LLM error ({}): {msg}", crate::error_handler::friendly_message(&msg));
+                                return format!(
+                                    "LLM error ({}): {msg}",
+                                    crate::error_handler::friendly_message(&msg)
+                                );
                             }
-                            let delay = std::time::Duration::from_millis(400 * 2u64.pow(attempt - 1));
+                            let delay =
+                                std::time::Duration::from_millis(400 * 2u64.pow(attempt - 1));
                             logging_system::info(&format!(
                                 "[llm] попытка {attempt} не удалась ({category}) — повтор через {}мс",
                                 delay.as_millis()
@@ -835,17 +883,36 @@ impl Agent {
             // Это совместимость с proxy/model template, а не свободный парсинг
             // произвольного текста.
             if self.llm_provider_name == "custom" && response.tool_use_blocks.is_empty() {
-                if let Some(parsed) = parser::extract_schema_function_call(&response.content, &tool_schemas) {
-                    let names = parsed.calls.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>().join(", ");
+                if let Some(parsed) =
+                    parser::extract_schema_function_call(&response.content, &tool_schemas)
+                {
+                    let names = parsed
+                        .calls
+                        .iter()
+                        .map(|(name, _)| name.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ");
                     logging_system::warning(&format!(
                         "[custom/adapter] текстовый function-call адаптирован по schema: {names}"
                     ));
-                    response.tool_use_blocks = parsed.calls.into_iter().enumerate().map(|(i, (name, input))| ToolUseBlock {
-                        id: format!("custom_text_call_{i}"), name, input,
-                    }).collect();
+                    response.tool_use_blocks = parsed
+                        .calls
+                        .into_iter()
+                        .enumerate()
+                        .map(|(i, (name, input))| ToolUseBlock {
+                            id: format!("custom_text_call_{i}"),
+                            name,
+                            input,
+                        })
+                        .collect();
                     response.content = parsed.cleaned;
                 } else if let Some(parsed) = parser::extract_tool_calls(&response.content) {
-                    let names = parsed.calls.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>().join(", ");
+                    let names = parsed
+                        .calls
+                        .iter()
+                        .map(|(name, _)| name.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ");
                     logging_system::warning(&format!(
                         "[custom/tools] нераспознанный текстовый псевдовызов ({names}); ничего не выполнено"
                     ));
@@ -895,19 +962,25 @@ self.monitoring.record_llm_request(self.llm_provider_name, &self.llm_model_name,
 
                 if self.debug {
                     for tc in &tool_calls {
-                        logging_system::debug(&format!("Calling tool: {} with args: {:?}", tc.name, tc.input));
+                        logging_system::debug(&format!(
+                            "Calling tool: {} with args: {:?}",
+                            tc.name, tc.input
+                        ));
                     }
                 }
 
                 // DOOM-LOOP: идентичные вызовы подряд блокируются ДО
                 // выполнения (блокировка записывается как tool-результат,
                 // чтобы модель видела объяснение и меняла подход).
-                let mut blocked: std::collections::HashMap<usize, String> = std::collections::HashMap::new();
+                let mut blocked: std::collections::HashMap<usize, String> =
+                    std::collections::HashMap::new();
                 for (i, tc) in tool_calls.iter().enumerate() {
                     if let Err(expl) = doom_detector.check(&tc.name, &tc.input) {
                         logging_system::warning(&format!(
                             "[doom-loop] блокирован вызов {} ({}): {} повторов подряд",
-                            tc.name, tc.id, tool_guard::DOOM_LOOP_LIMIT
+                            tc.name,
+                            tc.id,
+                            tool_guard::DOOM_LOOP_LIMIT
                         ));
                         blocked.insert(i, expl);
                     }
@@ -940,7 +1013,12 @@ self.monitoring.record_llm_request(self.llm_provider_name, &self.llm_model_name,
                     async move {
                         match blocked_msg {
                             Some(expl) => {
-                                state_db.finish_tool_call(&call_id, false, &format!("doom-loop: {expl}"), 0.0);
+                                state_db.finish_tool_call(
+                                    &call_id,
+                                    false,
+                                    &format!("doom-loop: {expl}"),
+                                    0.0,
+                                );
                                 (name, input, ToolResult::error(expl), 0.0)
                             }
                             None => {
@@ -960,7 +1038,10 @@ self.monitoring.record_llm_request(self.llm_provider_name, &self.llm_model_name,
                                 let out_or_err = if ok {
                                     result.output.clone()
                                 } else {
-                                    result.error.clone().unwrap_or_else(|| "Unknown error".to_string())
+                                    result
+                                        .error
+                                        .clone()
+                                        .unwrap_or_else(|| "Unknown error".to_string())
                                 };
                                 // BOUND TOOL OUTPUT (tool_guard.rs): большой
                                 // вывод не тащится ни в БД, ни в контекст —
@@ -970,17 +1051,38 @@ self.monitoring.record_llm_request(self.llm_provider_name, &self.llm_model_name,
                                 // learning/hook видят обрезанную версию.
                                 let bounded = tool_guard::bound_tool_output(&call_id, &out_or_err);
                                 state_db.finish_tool_call(&call_id, ok, &bounded, dur);
-                                let result = if ok {
+                                // ВАЖНО: изображения (camera_capture /
+                                // screen_capture) не должны потеряться при
+                                // пересборке ToolResult — иначе модель
+                                // получит «снимок сделан», но не сам кадр.
+                                let images = result.images.clone();
+                                let mut result = if ok {
                                     ToolResult::success(bounded)
                                 } else {
                                     ToolResult::error(bounded)
                                 };
+                                result.images = images;
                                 (name, input, result, dur)
                             }
                         }
                     }
                 });
-                let executed: Vec<(String, serde_json::Value, ToolResult, f64)> = join_all(futures).await;
+                let all_reads = tool_calls
+                    .iter()
+                    .all(|call| tool_guard::can_run_in_parallel(&call.name));
+                let executed: Vec<(String, serde_json::Value, ToolResult, f64)> = if all_reads {
+                    // Fast path: independent reads have no ordering dependency.
+                    join_all(futures).await
+                } else {
+                    // Preserve the order requested by the model whenever a
+                    // response contains a possible side effect. This avoids
+                    // races such as file_write→file_read and git add→commit.
+                    let mut results = Vec::new();
+                    for future in futures {
+                        results.push(future.await);
+                    }
+                    results
+                };
 
                 // Monitoring: счётчики + структурированный лог на каждый вызов.
                 for (name, input, result, duration_ms) in &executed {
@@ -988,7 +1090,8 @@ self.monitoring.record_llm_request(self.llm_provider_name, &self.llm_model_name,
                     if !result.success {
                         self.metrics.tool_errors.fetch_add(1, Ordering::Relaxed);
                     }
-                    self.monitoring.record_tool_execution(name, result.success, *duration_ms);
+                    self.monitoring
+                        .record_tool_execution(name, result.success, *duration_ms);
                     logging_system::get_logger().log_tool_execution(
                         name,
                         result.success,
@@ -1004,9 +1107,14 @@ self.monitoring.record_llm_request(self.llm_provider_name, &self.llm_model_name,
                         .map(|o| o.clone().into_iter().collect())
                         .unwrap_or_default();
                     if result.success {
-                        self.learning.record_success(name, &params, &self.llm_model_label);
+                        self.learning
+                            .record_success(name, &params, &self.llm_model_label);
                     } else {
-                        self.learning.record_failure(name, result.error.as_deref().unwrap_or("unknown error"), &params);
+                        self.learning.record_failure(
+                            name,
+                            result.error.as_deref().unwrap_or("unknown error"),
+                            &params,
+                        );
                     }
                 }
 
@@ -1060,12 +1168,25 @@ self.monitoring.record_llm_request(self.llm_provider_name, &self.llm_model_name,
                 messages.push(assistant_tools_msg.clone());
                 self.session.append_message(&assistant_tools_msg);
                 let mut tool_msgs: Vec<LLMMessage> = Vec::new();
+                let mut image_names: Vec<String> = Vec::new();
+                let mut image_attachments: Vec<String> = Vec::new();
                 for (id, name, result) in &tool_results {
                     let text = if result.success {
                         format!("[{}] {}", name, result.output)
                     } else {
-                        format!("[{}] ОШИБКА: {}", name, result.error.clone().unwrap_or_else(|| "Unknown error".to_string()))
+                        format!(
+                            "[{}] ОШИБКА: {}",
+                            name,
+                            result
+                                .error
+                                .clone()
+                                .unwrap_or_else(|| "Unknown error".to_string())
+                        )
                     };
+                    if !result.images.is_empty() {
+                        image_names.push(name.clone());
+                        image_attachments.extend(result.images.iter().cloned());
+                    }
                     let m = LLMMessage::tool_result(id.clone(), text);
                     messages.push(m.clone());
                     tool_msgs.push(m);
@@ -1073,6 +1194,26 @@ self.monitoring.record_llm_request(self.llm_provider_name, &self.llm_model_name,
                 drop(messages);
                 for m in &tool_msgs {
                     self.session.append_message(m);
+                }
+
+                // МУЛЬТИМОДАЛЬНЫЕ РЕЗУЛЬТАТЫ (камера/экран): изображения
+                // нельзя класть в role:"tool" — OpenAI-диалект ждёт
+                // картинки в user-сообщении. Поэтому после всех
+                // tool-результатов добавляем отдельный user-turn с
+                // вложениями; модель видит и текст «снимок сделан», и кадр.
+                if !image_attachments.is_empty() {
+                    let count = image_attachments.len();
+                    let text = format!(
+                        "[вложения] Инструменты ({}) вернули {} изображени(й). \
+                         Они приложены к этому сообщению — рассмотри их и продолжи задачу.",
+                        image_names.join(", "),
+                        count
+                    );
+                    let image_msg = LLMMessage::user_with_images(text, image_attachments);
+                    let mut messages = self.messages.lock().await;
+                    messages.push(image_msg.clone());
+                    drop(messages);
+                    self.session.append_message(&image_msg);
                 }
             } else {
                 // ИТЕРАЦИОННОЕ НАПОМИНАНИЕ (как system-reminder в CC): если
@@ -1082,10 +1223,11 @@ self.monitoring.record_llm_request(self.llm_provider_name, &self.llm_model_name,
                 // модель на следующем ходе видит свой недочёт.
                 let mut text = response.content;
                 let claims_success = ["успешн", "готово", "создан", "✅", "done", "success"]
-                    .iter().any(|k| text.to_lowercase().contains(k));
-                let verified = turn_tools.iter().any(|t| {
-                    matches!(t.as_str(), "bash" | "run_tests" | "verify_result")
-                });
+                    .iter()
+                    .any(|k| text.to_lowercase().contains(k));
+                let verified = turn_tools
+                    .iter()
+                    .any(|t| matches!(t.as_str(), "bash" | "run_tests" | "verify_result"));
                 if claims_success && !verified {
                     text.push_str("\n\n⚠️ Самопроверка: успех заявлен, но верифицирующая команда в этом ходе не запускалась.");
                 }
@@ -1138,7 +1280,9 @@ self.monitoring.record_llm_request(self.llm_provider_name, &self.llm_model_name,
         drop(messages);
         // /reset — новая сессия в каноническом хранилище (старая остаётся
         // в БД как архив, транскрипты не уничтожаются).
-        let new_id = self.state.new_session(&self.llm_provider_name, &self.llm_model_name);
+        let new_id = self
+            .state
+            .new_session(&self.llm_provider_name, &self.llm_model_name);
         self.session.set_id(new_id);
     }
 
@@ -1174,9 +1318,15 @@ self.monitoring.record_llm_request(self.llm_provider_name, &self.llm_model_name,
             let messages = self.messages.lock().await;
             let est: u64 = messages.iter().map(|m| estimate_tokens(&m.content)).sum();
             if est > COMPACT_TOKEN_BUDGET {
-                (true, format!("~{} токенов > бюджета {COMPACT_TOKEN_BUDGET}", est))
+                (
+                    true,
+                    format!("~{} токенов > бюджета {COMPACT_TOKEN_BUDGET}", est),
+                )
             } else if messages.len() > COMPACT_THRESHOLD_MSGS {
-                (true, format!("{} сообщений > {COMPACT_THRESHOLD_MSGS}", messages.len()))
+                (
+                    true,
+                    format!("{} сообщений > {COMPACT_THRESHOLD_MSGS}", messages.len()),
+                )
             } else {
                 (false, String::new())
             }
@@ -1227,7 +1377,14 @@ self.monitoring.record_llm_request(self.llm_provider_name, &self.llm_model_name,
                 .join("\n\n")
         ));
 
-        match self.aux_client().complete(&[summary_prompt], Some("Ты помощник, который кратко и точно резюмирует диалоги.")).await {
+        match self
+            .aux_client()
+            .complete(
+                &[summary_prompt],
+                Some("Ты помощник, который кратко и точно резюмирует диалоги."),
+            )
+            .await
+        {
             Ok(resp) => {
                 let mut messages = self.messages.lock().await;
                 let mut new_messages = vec![LLMMessage {
@@ -1236,6 +1393,7 @@ self.monitoring.record_llm_request(self.llm_provider_name, &self.llm_model_name,
                         "[Сжатая сводка предыдущей части диалога]\n{}\n\n[Реплики пользователя сохранены дословно ниже]",
                         resp.content
                     ),
+                    images: Vec::new(),
                     tool_calls: None,
                     tool_call_id: None,
                 }];
@@ -1265,7 +1423,11 @@ self.monitoring.record_llm_request(self.llm_provider_name, &self.llm_model_name,
             Err(e) => {
                 // Не удалось сжать через LLM — не блокируем диалог, просто
                 // оставляем историю как есть на этот раз.
-                logging_system::get_logger().log_llm_error(&self.llm_model_label, "compress_context", &e.to_string());
+                logging_system::get_logger().log_llm_error(
+                    &self.llm_model_label,
+                    "compress_context",
+                    &e.to_string(),
+                );
             }
         }
     }
@@ -1294,7 +1456,11 @@ self.monitoring.record_llm_request(self.llm_provider_name, &self.llm_model_name,
         self.llm_model_label = format!("{}/{}", self.llm_provider_name, config.model);
         self.llm = create_llm_client(config);
         // Смена провайдера/модели фиксируется в текущей сессии БД.
-        self.state.set_session_provider_model(self.session.id(), self.llm_provider_name, &self.llm_model_name);
+        self.state.set_session_provider_model(
+            self.session.id(),
+            self.llm_provider_name,
+            &self.llm_model_name,
+        );
     }
 
     /// Идентификатор текущей сессии в state.db — для recovery-логики REPL.
@@ -1359,7 +1525,10 @@ self.monitoring.record_llm_request(self.llm_provider_name, &self.llm_model_name,
         ));
         let resp = self
             .aux_client()
-            .complete(&[prompt], Some("Ты генератор коротких подсказок следующих действий"))
+            .complete(
+                &[prompt],
+                Some("Ты генератор коротких подсказок следующих действий"),
+            )
             .await
             .ok()?;
         let t = resp.content.trim().to_string();
@@ -1372,8 +1541,53 @@ self.monitoring.record_llm_request(self.llm_provider_name, &self.llm_model_name,
     }
 }
 
+/// Загрузить ~/.hephaestus/.env (KEY=VALUE, по строке; «export » в
+/// начале и кавычки вокруг значения допустимы; # — комментарий).
+/// Уже установленные переменные НЕ трогаем — окружение важнее файла.
+/// Ошибки молча игнорируем: нет файла — нечего грузить.
+fn load_hephaestus_dotenv() {
+    let Ok(home) = std::env::var("HEPHAESTUS_HOME")
+        .map(std::path::PathBuf::from)
+        .or_else(|_| {
+            dirs::home_dir()
+                .map(|h| h.join(".hephaestus").to_path_buf())
+                .ok_or(())
+        })
+    else {
+        return;
+    };
+    let Ok(content) = std::fs::read_to_string(home.join(".env")) else {
+        return;
+    };
+    for line in content.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let line = line.strip_prefix("export ").unwrap_or(line);
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        let key = key.trim();
+        if key.is_empty() || std::env::var_os(key).is_some() {
+            continue; // env важнее файла — не перезаписываем
+        }
+        let value = value.trim().trim_matches('"').trim_matches('\'');
+        // ВАЖНО: вставляем с retain, чтобы ключи не «утекли» в дочерние
+        // shell-процессы инструментов? Нет — наоборот, ДОЛЖНЫ утекать:
+        // инструментам (curl в shell-tool) ключи нужны так же.
+        std::env::set_var(key, value);
+    }
+}
+
 #[tokio::main]
 async fn main() {
+    // .env из ~/.hephaestus: чтобы ключи (NVIDIA_API_KEY и т.п.) не
+    // приходилось export-ить в каждый запуск шелла. Парсим до всего
+    // остального — конфиг провайдера читается ниже и уже видит ключи.
+    // Существующие переменные окружения НЕ перезаписываем (env важнее).
+    load_hephaestus_dotenv();
+
     // BOOTSTRAP первого запуска: примеры конфигов вшиты в бинарник и
     // распаковываются в ~/.hephaestus/ у каждого пользователя свои.
     // Существующие файлы никогда не перезаписываются.
@@ -1383,8 +1597,13 @@ async fn main() {
         for p in &bootstrapped {
             eprintln!("   {}", p.display());
         }
-        let home = std::env::var("HEPHAESTUS_HOME")
-            .unwrap_or_else(|_| dirs::home_dir().map(|h| h.join(".hephaestus")).unwrap_or_default().to_string_lossy().to_string());
+        let home = std::env::var("HEPHAESTUS_HOME").unwrap_or_else(|_| {
+            dirs::home_dir()
+                .map(|h| h.join(".hephaestus"))
+                .unwrap_or_default()
+                .to_string_lossy()
+                .to_string()
+        });
         eprintln!("   Токен Telegram: /telegram save <токен> (или {home}/telegram_token.txt)");
         eprintln!();
     }
@@ -1458,7 +1677,9 @@ async fn main() {
         true,
         workdir,
         agent_config.permissions.rules.clone(),
-        Some(tools::db_universal::DbConnections::new(agent_config.databases.clone())),
+        Some(tools::db_universal::DbConnections::new(
+            agent_config.databases.clone(),
+        )),
     );
     // SMALL MODEL (config.toml: small_model = "...") — служебные вызовы
     // (сводка контекста, подсказки) идут через дешёвую модель, основная
@@ -1480,7 +1701,9 @@ async fn main() {
             crate::logging_system::error(&format!(
                 "ПАНИКА: {} ({})",
                 info,
-                info.location().map(|l| format!("{}:{}", l.file(), l.line())).unwrap_or_default()
+                info.location()
+                    .map(|l| format!("{}:{}", l.file(), l.line()))
+                    .unwrap_or_default()
             ));
             default_hook(info);
         }));
@@ -1518,7 +1741,10 @@ async fn main() {
         Ok(servers) if !servers.is_empty() => {
             eprintln!("🔌 MCP: подключаю {} сервер(ов)…", servers.len());
             for s in &servers {
-                let report = agent.mcp.connect_and_register(s, &agent.shared_tools()).await;
+                let report = agent
+                    .mcp
+                    .connect_and_register(s, &agent.shared_tools())
+                    .await;
                 let mark = if report.ok { "✅" } else { "⚠️" };
                 eprintln!("{} MCP [{}]: {}", mark, report.name, report.detail);
             }
@@ -1538,13 +1764,16 @@ async fn main() {
     // Частая причина "бот не работает": агент перезапущен, а /telegram
     // start никто не ввёл вручную — бот мёртв до команды. Если токен
     // сохранён, бот поднимается САМ. Отключить: --no-telegram.
-    if !args.iter().any(|a| a == "--no-telegram" || a == "--simple" || a == "--voice" || a == "--telegram")
+    if !args
+        .iter()
+        .any(|a| a == "--no-telegram" || a == "--simple" || a == "--voice" || a == "--telegram")
         && telegram_bot::load_token().is_some()
     {
         let agent_arc = Arc::new(tokio::sync::Mutex::new(agent));
         Agent::spawn_queue_worker(&agent_arc).await;
-        let allowed_chat_id =
-            std::env::var("TELEGRAM_ALLOWED_CHAT_ID").ok().and_then(|v| v.parse::<i64>().ok());
+        let allowed_chat_id = std::env::var("TELEGRAM_ALLOWED_CHAT_ID")
+            .ok()
+            .and_then(|v| v.parse::<i64>().ok());
         let bot = telegram_bot::TelegramBot::new(
             telegram_bot::load_token().unwrap_or_default(),
             agent_arc.clone(),
@@ -1552,7 +1781,9 @@ async fn main() {
         );
         tokio::spawn(async move {
             bot.run().await;
-            crate::logging_system::warning("[telegram] ПОТОК БОТА ЗАВЕРШИЛСЯ (вернулся из run() — см. причину выше в логе)");
+            crate::logging_system::warning(
+                "[telegram] ПОТОК БОТА ЗАВЕРШИЛСЯ (вернулся из run() — см. причину выше в логе)",
+            );
         });
         eprintln!("✅ Telegram-бот запущен автоматически (отключить: --no-telegram)\n");
         // TUI работает на ТОМ ЖЕ общем агенте — одна очередь/диалог.
@@ -1564,7 +1795,10 @@ async fn main() {
 
     // Логотип — только для полноэкранного REPL (не для --simple/--telegram,
     // где смешивать ANSI-анимацию с построчным выводом не нужно).
-    if !args.iter().any(|a| a == "--simple" || a == "--telegram" || a == "--voice" || a == "--no-logo") {
+    if !args
+        .iter()
+        .any(|a| a == "--simple" || a == "--telegram" || a == "--voice" || a == "--no-logo")
+    {
         hephaestus_logo::show_logo_animated(1.5).await;
     }
 

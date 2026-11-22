@@ -1,8 +1,13 @@
 # Гефест (Hephaestus) — AI Coding Agent
 
-AI-агент для разработки на Rust: TUI-интерфейс, 40+ инструментов (файлы, bash,
-git, БД sqlite/postgres/mysql/redis, web, cron, суб-агенты), голосовой ввод,
-Telegram-бот, undo через теневые git-снапшоты, SQLite-состояние с recovery.
+AI-агент для разработки на Rust: TUI-интерфейс, 95+ инструментов (файлы, bash,
+git, БД sqlite/postgres/mysql/redis, web, cron, суб-агенты), зрение (веб-камера
+и экран), computer use (мышь/клавиатура), голосовой ввод, Telegram-бот, undo
+через теневые git-снапшоты, SQLite-состояние с recovery.
+
+Код разбит на Cargo workspace: корневой пакет `hephaestus-rs` — агент и TUI,
+переиспользуемые слои — в `crates/` (`hephaestus-voice`, `hephaestus-vision`,
+`hephaestus-computer`).
 
 > Python-версия (v14) сохранена в ветке `legacy-python`.
 
@@ -34,6 +39,16 @@ cargo build --release   # или: cargo install --path .
 ./target/release/hephaestus-rs
 ```
 
+Для камеры на Linux нужен `ffmpeg` (рекомендуется) — либо `fswebcam`/`streamer`:
+
+```bash
+sudo apt install ffmpeg          # Debian/Ubuntu
+sudo dnf install ffmpeg          # Fedora
+```
+
+Захват экрана работает через X11 или Wayland (GNOME/portal) без внешних
+программ. Камера на Windows использует Media Foundation (ничего ставить не надо).
+
 ## Сборка из исходников (Windows)
 
 ```powershell
@@ -47,7 +62,52 @@ cargo build --release --target x86_64-pc-windows-gnu   # нужен mingw-w64
 - Разрешения: [[permissions.rules]] в config.toml, аудит в permission_log
 - Состояние: SQLite (WAL), recovery после крашей, kill -9 переживает
 - Голос: Whisper STT; Telegram-бот с автозапуском
-- Безопасность: hard-block паттерны, подтверждение rm/db_write
+- Зрение: камера (`camera_list`, `camera_capture`) и экран (`screen_list`,
+  `screen_capture`); кадр автоматически прикладывается к сообщению модели
+- Computer use: `computer_info`, `mouse_move/click/scroll`, `type_text`,
+  `press_keys` — с пересчётом координат и подтверждением доступа
+- Мультимодальность: Ollama (qwen-vl/llava), OpenAI, OpenRouter, Anthropic
+- Безопасность: hard-block паттерны, подтверждение rm/db_write, доступ к
+  камере/экрану/вводу спрашивается через общую систему разрешений
+
+## Зрение и computer use
+
+Скажи агенту обычными словами — он сам вызовет инструменты:
+
+- «Посмотри в камеру, что у меня на столе?»
+- «Что сейчас на экране? Разбери ошибку.»
+- «Открой настройки и включи тёмную тему.» (мышь/клавиатура)
+
+Инструменты:
+
+| Инструмент | Что делает | Аргументы |
+|---|---|---|
+| `camera_list` | список камер | — |
+| `camera_capture` | один кадр с камеры | `index` (0), `max_width` |
+| `screen_list` | список мониторов | — |
+| `screen_capture` | снимок экрана | `monitor`, `max_width` (0 = нативно) |
+| `computer_info` | размер экрана и курсор | — |
+| `mouse_move` | переместить курсор | `x`, `y` |
+| `mouse_click` | клик(и) | `button`, `count`, `x`, `y` |
+| `mouse_scroll` | прокрутка | `amount` (±50), `horizontal` |
+| `type_text` | ввод текста | `text` |
+| `press_keys` | горячие клавиши | `keys` (массив или `ctrl+shift+t`) |
+
+Первый вызов камеры/экрана/мыши/клавиатуры спросит разрешение (как
+удаление файла). Ответ «всегда» действует до конца сессии. Для локальной
+Ollama нужна vision-модель, например:
+
+```bash
+ollama pull qwen2.5vl:7b
+# затем в ~/.hephaestus/config.toml: model = "qwen2.5vl:7b"
+```
+
+Картинки не сохраняются в SQLite и `session.json` (история не раздувается
+base64); в базе остаётся текстовая запись о снимке.
+
+На Linux с дробным масштабированием (Wayland/GNOME) снимок и ввод живут в
+разных сетках координат — агент пересчитывает их автоматически. Синтетический
+ввод в нативные Wayland-окна зависит от композитора; на Windows он нативный.
 
 ## Статус
 151 unit-тест · живые pty-прогоны TUI · Windows exe (x86_64-pc-windows-gnu,

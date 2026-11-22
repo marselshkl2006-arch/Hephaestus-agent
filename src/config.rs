@@ -20,9 +20,9 @@
 //! `/provider save <имя>` / `/provider use <имя>` в `repl.rs`.
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::collections::HashMap;
 use std::path::PathBuf;
-use serde_json::Value;
 
 use crate::llm::{LLMConfig, LLMProvider};
 
@@ -188,7 +188,10 @@ impl AgentConfig {
         match std::fs::read_to_string(&path) {
             Ok(content) => match toml::from_str::<AgentConfig>(&content) {
                 Ok(cfg) => LoadResult::Loaded(cfg),
-                Err(e) => LoadResult::ParseError { default: Self::default(), error: e.to_string() },
+                Err(e) => LoadResult::ParseError {
+                    default: Self::default(),
+                    error: e.to_string(),
+                },
             },
             Err(_) => LoadResult::NotFound(Self::default()),
         }
@@ -244,7 +247,10 @@ impl AgentConfig {
             LoadResult::Loaded(c) => c,
             LoadResult::NotFound(_) => Self::default(),
             LoadResult::ParseError { error, .. } => {
-                return Err(format!("конфиг повреждён, не могу сохранить work_dir: {}", error));
+                return Err(format!(
+                    "конфиг повреждён, не могу сохранить work_dir: {}",
+                    error
+                ));
             }
         };
         cfg.work_dir = Some(path.display().to_string());
@@ -296,7 +302,9 @@ impl AgentConfig {
             }
         };
 
-        let base_url = self.base_url.clone()
+        let base_url = self
+            .base_url
+            .clone()
             .or_else(|| {
                 (provider == LLMProvider::Custom)
                     .then(|| std::env::var("CUSTOM_BASE_URL").ok())

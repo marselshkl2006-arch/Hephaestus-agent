@@ -85,19 +85,40 @@ const COMMANDS: &[(&str, &str)] = &[
     ("checkpoint", "<имя> — сохранить диалог под именем"),
     ("checkpoints", "список сохранённых чекпоинтов"),
     ("restore", "<id> — восстановить чекпоинт"),
-    ("provider", "[имя] [модель] [URL или ключ] [ключ] — сменить провайдера"),
+    (
+        "provider",
+        "[имя] [модель] [URL или ключ] [ключ] — сменить провайдера",
+    ),
     ("providers", "список провайдеров"),
     ("model", "[имя] — сменить модель / показать доступные"),
     ("models", "показать доступные модели"),
-    ("voice", "on|off|tts|wake|status — голосовой ввод (активатор «Гефест») и озвучка"),
-    ("telegram", "запустить Telegram-бота в фоне на этом же диалоге"),
+    (
+        "voice",
+        "on|off|tts|wake|status — голосовой ввод (активатор «Гефест») и озвучка",
+    ),
+    (
+        "telegram",
+        "запустить Telegram-бота в фоне на этом же диалоге",
+    ),
     ("goal", "<текст> — режим достижения цели"),
     ("tools", "список инструментов"),
-    ("work_dir", "[путь] — рабочая директория инструментов (с подтверждением доверия)"),
-    ("allow", "once|always — разрешить опасное действие; /deny — запретить"),
-    ("permissions", "постоянные разрешения; /permissions clear — сбросить"),
+    (
+        "work_dir",
+        "[путь] — рабочая директория инструментов (с подтверждением доверия)",
+    ),
+    (
+        "allow",
+        "once|always — разрешить опасное действие; /deny — запретить",
+    ),
+    (
+        "permissions",
+        "постоянные разрешения; /permissions clear — сбросить",
+    ),
     ("todos", "текущий план задачи агента (todo_write/todo_read)"),
-    ("mcp", "MCP-серверы; /mcp reload — перечитать конфиг и переподключить"),
+    (
+        "mcp",
+        "MCP-серверы; /mcp reload — перечитать конфиг и переподключить",
+    ),
     ("stats", "статистика сессии"),
     ("compress", "сжать контекст диалога"),
     ("undo", "откатить изменения файлов последнего хода агента"),
@@ -172,28 +193,56 @@ pub async fn run_shared(agent: Arc<Mutex<Agent>>) -> io::Result<()> {
     crate::logging_system::set_console_echo(false);
     let _echo_guard = EchoRestore;
     enable_raw_mode()?;
+    // TUI рисует в /dev/tty, а НЕ в fd 1 (stdout): тогда fd 1 можно
+    // безнаказанно глушить dup2'ом (kalosm/candle печатают баннер
+    // «Running on CPU…» println!-ом прямо в fd 1 во время загрузки
+    // whisper — в alternate screen это мусор поверх чата). crossterm
+    // raw mode и так работает через /dev/tty; теперь и отрисовка
+    // независима от stdout. Fallback на stdout — если tty не
+    // открылся (запуск без терминала, тесты).
+    let tty = std::fs::OpenOptions::new()
+        .write(true)
+        .open("/dev/tty")
+        .ok();
     let mut stdout = io::stdout();
+    let mut tty_or_stdout: Box<dyn std::io::Write> = match tty {
+        Some(f) => Box::new(f),
+        None => Box::new(stdout),
+    };
     // Захват мыши: колесо листает чат ПРИЛОЖЕНИЕМ, а ЛКМ-выделение
     // обрабатывается тоже приложением — с копированием в буфер ОС через
     // OSC52 и автоскроллом у краёв панели. Это заменяет старый костыль
     // с F2-переключателем режимов: теперь "копировать" и "листать"
     // работают одновременно, как в обычном терминале/Claude Code.
-    execute!(stdout, EnterAlternateScreen, EnableMouseCapture, EnableBracketedPaste)?;
-    let backend = CrosstermBackend::new(stdout);
+    {
+        let mut w = &mut tty_or_stdout;
+        execute!(
+            w,
+            EnterAlternateScreen,
+            EnableMouseCapture,
+            EnableBracketedPaste
+        )?;
+    }
+    let backend = CrosstermBackend::new(tty_or_stdout);
     let mut terminal = Terminal::new(backend)?;
 
     let result = run_app(&mut terminal, agent).await;
 
     // Восстановление терминала — всегда, даже если run_app вернул ошибку.
     let _ = disable_raw_mode();
-    let _ = execute!(terminal.backend_mut(), LeaveAlternateScreen, DisableMouseCapture, DisableBracketedPaste);
+    let _ = execute!(
+        terminal.backend_mut(),
+        LeaveAlternateScreen,
+        DisableMouseCapture,
+        DisableBracketedPaste
+    );
     let _ = terminal.show_cursor();
 
     result
 }
 
 async fn run_app(
-    terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+    terminal: &mut Terminal<CrosstermBackend<Box<dyn std::io::Write>>>,
     agent: Arc<Mutex<Agent>>,
 ) -> io::Result<()> {
     // Очередь запросов (request_queue.rs): один воркер на весь процесс,
@@ -230,20 +279,34 @@ async fn run_app(
                 unfinished.len()
             )];
             for tc in unfinished.iter().take(10) {
-                lines.push(format!("   [{}] {} — статус: {}", tc.name, tc.call_id, tc.status));
+                lines.push(format!(
+                    "   [{}] {} — статус: {}",
+                    tc.name, tc.call_id, tc.status
+                ));
             }
             history.push(HistoryEntry::new(Role::System, lines.join("\n")));
         }
         let restored = a.state.load_messages(a.session_id());
         let count = restored.len();
         for msg in &restored {
-            history.push(HistoryEntry::new(llm_role_to_repl_role(&msg.role), msg.content.clone()));
+            history.push(HistoryEntry::new(
+                llm_role_to_repl_role(&msg.role),
+                msg.content.clone(),
+            ));
         }
         if count > 0 {
-            let when = a.state.session_updated_at(a.session_id()).unwrap_or_default();
+            let when = a
+                .state
+                .session_updated_at(a.session_id())
+                .unwrap_or_default();
             history.push(HistoryEntry::new(
                 Role::System,
-                format!("── Восстановлена сессия #{}: {} сообщений (активность {}) ──", a.session_id(), count, when),
+                format!(
+                    "── Восстановлена сессия #{}: {} сообщений (активность {}) ──",
+                    a.session_id(),
+                    count,
+                    when
+                ),
             ));
         }
         // ВАЖНО: восстановленное должно попасть и в LLM-контекст агента
@@ -1053,8 +1116,12 @@ async fn handle_voice_cmd(
             use crate::voice_worker::{tts_enabled, voice_state};
             let st = match voice_state() {
                 crate::voice_worker::VoiceWorkerState::Off => "остановлен".to_string(),
-                crate::voice_worker::VoiceWorkerState::Listening => "🎙 слушает активатор «Гефест»".to_string(),
-                crate::voice_worker::VoiceWorkerState::Transcribing => "⏳ распознаёт фразу".to_string(),
+                crate::voice_worker::VoiceWorkerState::Listening => {
+                    "🎙 слушает активатор «Гефест»".to_string()
+                }
+                crate::voice_worker::VoiceWorkerState::Transcribing => {
+                    "⏳ распознаёт фразу".to_string()
+                }
             };
             say(format!(
                 "🎤 Голос: {st} │ TTS-ответы: {} │ движок TTS: {}\n/voice on|off — воркер · /voice tts — озвучка ответов · говори: «Гефест, <команда>»",
@@ -1106,15 +1173,17 @@ fn tool_progress_hook(
                     if !diff_body.is_empty() {
                         let header = HistoryEntry::new(
                             Role::System,
-                            format!("📝 {} — {} (+{}/−{})", name, path,
+                            format!(
+                                "📝 {} — {} (+{}/−{})",
+                                name,
+                                path,
                                 diff_body.lines().filter(|l| l.starts_with('+')).count(),
-                                diff_body.lines().filter(|l| l.starts_with('-')).count()),
+                                diff_body.lines().filter(|l| l.starts_with('-')).count()
+                            ),
                         );
                         let _ = tx.send(ReplMsg::Update(header));
-                        let diff_entry = HistoryEntry::new(
-                            Role::Diff,
-                            format!("--- {}\n{}", path, diff_body),
-                        );
+                        let diff_entry =
+                            HistoryEntry::new(Role::Diff, format!("--- {}\n{}", path, diff_body));
                         let _ = tx.send(ReplMsg::Update(diff_entry));
                         return;
                     }
@@ -1143,7 +1212,11 @@ fn tool_progress_hook(
                 format!(
                     "🔧 {} — ошибка: {}",
                     name,
-                    if first_line.is_empty() { "(без подробностей, см. /stats → логи)" } else { &first_line }
+                    if first_line.is_empty() {
+                        "(без подробностей, см. /stats → логи)"
+                    } else {
+                        &first_line
+                    }
                 ),
             )
         };
@@ -1216,7 +1289,10 @@ async fn handle_command(
             Err(_) => "(агент занят, попробуйте ещё раз)".to_string(),
         };
         let pending_note = match pending_workdir {
-            Some(p) => format!("\nОжидает подтверждения: {} (/work_dir ok или /work_dir cancel)", p.display()),
+            Some(p) => format!(
+                "\nОжидает подтверждения: {} (/work_dir ok или /work_dir cancel)",
+                p.display()
+            ),
             None => String::new(),
         };
         history.push(HistoryEntry::new(Role::System, format!(
@@ -1225,9 +1301,15 @@ async fn handle_command(
         )));
         return false;
     }
-    if let Some(arg) = cmd.strip_prefix("work_dir ").map(str::trim)
+    if let Some(arg) = cmd
+        .strip_prefix("work_dir ")
+        .map(str::trim)
         .filter(|s| !s.is_empty())
-        .or_else(|| cmd.strip_prefix("workdir ").map(str::trim).filter(|s| !s.is_empty()))
+        .or_else(|| {
+            cmd.strip_prefix("workdir ")
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
     {
         let arg = arg.trim_matches('"');
         match arg {
@@ -1250,18 +1332,30 @@ async fn handle_command(
                         }
                         Err(_) => {
                             *pending_workdir = Some(path);
-                            history.push(HistoryEntry::new(Role::System, "Агент занят — попробуйте подтвердить ещё раз через секунду."));
+                            history.push(HistoryEntry::new(
+                                Role::System,
+                                "Агент занят — попробуйте подтвердить ещё раз через секунду.",
+                            ));
                         }
                     },
-                    None => history.push(HistoryEntry::new(Role::System, "Нет ожидающего подтверждения. Сначала: /work_dir <путь>")),
+                    None => history.push(HistoryEntry::new(
+                        Role::System,
+                        "Нет ожидающего подтверждения. Сначала: /work_dir <путь>",
+                    )),
                 }
                 return false;
             }
             "cancel" | "no" | "нет" => {
                 if pending_workdir.take().is_some() {
-                    history.push(HistoryEntry::new(Role::System, "Смена рабочей директории отменена."));
+                    history.push(HistoryEntry::new(
+                        Role::System,
+                        "Смена рабочей директории отменена.",
+                    ));
                 } else {
-                    history.push(HistoryEntry::new(Role::System, "Нечего отменять — нет ожидающего подтверждения."));
+                    history.push(HistoryEntry::new(
+                        Role::System,
+                        "Нечего отменять — нет ожидающего подтверждения.",
+                    ));
                 }
                 return false;
             }
@@ -1279,8 +1373,14 @@ async fn handle_command(
                     path.display(), file_count
                 )));
             }
-            Ok(_) => history.push(HistoryEntry::new(Role::Error, format!("{} — это не директория.", expanded.display()))),
-            Err(e) => history.push(HistoryEntry::new(Role::Error, format!("{}: {}", expanded.display(), e))),
+            Ok(_) => history.push(HistoryEntry::new(
+                Role::Error,
+                format!("{} — это не директория.", expanded.display()),
+            )),
+            Err(e) => history.push(HistoryEntry::new(
+                Role::Error,
+                format!("{}: {}", expanded.display(), e),
+            )),
         }
         return false;
     }
@@ -1292,7 +1392,10 @@ async fn handle_command(
         return handle_checkpoint_save(name.trim(), agent, history).await;
     }
     if cmd == "checkpoint" {
-        history.push(HistoryEntry::new(Role::System, "Использование: /checkpoint <имя>"));
+        history.push(HistoryEntry::new(
+            Role::System,
+            "Использование: /checkpoint <имя>",
+        ));
         return false;
     }
     if cmd == "checkpoints" {
@@ -1323,18 +1426,36 @@ async fn handle_command(
                 Ok(mut a) => {
                     let count = messages.len();
                     for m in &messages {
-                        history.push(HistoryEntry::new(llm_role_to_repl_role(&m.role), m.content.clone()));
+                        history.push(HistoryEntry::new(
+                            llm_role_to_repl_role(&m.role),
+                            m.content.clone(),
+                        ));
                     }
                     let llm_messages: Vec<LLMMessage> = messages
                         .into_iter()
-                        .map(|m| LLMMessage { role: m.role, content: m.content, tool_calls: None, tool_call_id: None })
+                        .map(|m| LLMMessage {
+                            role: m.role,
+                            content: m.content,
+                            images: Vec::new(),
+                            tool_calls: None,
+                            tool_call_id: None,
+                        })
                         .collect();
                     a.load_messages(llm_messages).await;
-                    history.push(HistoryEntry::new(Role::System, format!("── Восстановлен чекпоинт '{}': {} сообщений ──", id, count)));
+                    history.push(HistoryEntry::new(
+                        Role::System,
+                        format!("── Восстановлен чекпоинт '{}': {} сообщений ──", id, count),
+                    ));
                 }
-                Err(_) => history.push(HistoryEntry::new(Role::System, "Агент занят — попробуйте ещё раз чуть позже.")),
+                Err(_) => history.push(HistoryEntry::new(
+                    Role::System,
+                    "Агент занят — попробуйте ещё раз чуть позже.",
+                )),
             },
-            Err(e) => history.push(HistoryEntry::new(Role::Error, format!("Не удалось восстановить чекпоинт '{}': {}", id, e))),
+            Err(e) => history.push(HistoryEntry::new(
+                Role::Error,
+                format!("Не удалось восстановить чекпоинт '{}': {}", id, e),
+            )),
         }
         return false;
     }
@@ -1367,7 +1488,10 @@ async fn handle_command(
             return handle_provider_forget(name.trim(), history).await;
         }
         if busy {
-            history.push(HistoryEntry::new(Role::System, "Агент обрабатывает предыдущий запрос — дождитесь ответа перед сменой провайдера."));
+            history.push(HistoryEntry::new(
+                Role::System,
+                "Агент обрабатывает предыдущий запрос — дождитесь ответа перед сменой провайдера.",
+            ));
             return false;
         }
         spawn_provider_switch(arg, agent, tx);
@@ -1376,7 +1500,10 @@ async fn handle_command(
     }
     if cmd == "model" || cmd == "models" {
         if busy {
-            history.push(HistoryEntry::new(Role::System, "Агент обрабатывает предыдущий запрос — дождитесь ответа."));
+            history.push(HistoryEntry::new(
+                Role::System,
+                "Агент обрабатывает предыдущий запрос — дождитесь ответа.",
+            ));
             return false;
         }
         spawn_model_list(agent, tx);
@@ -1385,7 +1512,10 @@ async fn handle_command(
     }
     if let Some(arg) = cmd.strip_prefix("model ") {
         if busy {
-            history.push(HistoryEntry::new(Role::System, "Агент обрабатывает предыдущий запрос — дождитесь ответа перед сменой модели."));
+            history.push(HistoryEntry::new(
+                Role::System,
+                "Агент обрабатывает предыдущий запрос — дождитесь ответа перед сменой модели.",
+            ));
             return false;
         }
         spawn_model_switch(arg.trim(), agent, tx);
@@ -1410,11 +1540,17 @@ async fn handle_command(
     if let Some(token) = cmd.strip_prefix("telegram save ") {
         let token = token.trim();
         if token.is_empty() {
-            history.push(HistoryEntry::new(Role::System, "Использование: /telegram save <токен>"));
+            history.push(HistoryEntry::new(
+                Role::System,
+                "Использование: /telegram save <токен>",
+            ));
         } else {
             match crate::telegram_bot::save_token(token) {
                 Ok(_) => history.push(HistoryEntry::new(Role::System, "✅ Токен сохранён.")),
-                Err(e) => history.push(HistoryEntry::new(Role::Error, format!("Не удалось сохранить токен: {}", e))),
+                Err(e) => history.push(HistoryEntry::new(
+                    Role::Error,
+                    format!("Не удалось сохранить токен: {}", e),
+                )),
             }
         }
         return false;
@@ -1449,7 +1585,13 @@ async fn handle_command(
     // /allow once — один раз, /allow always — всегда для этого ключа,
     // /deny — отказ. Пока инструмент ждёт ответа, агент приостановлен
     // ТОЛЬКО на этом вызове: TUI и остальные инструменты работают.
-    if cmd == "allow" || cmd == "always" || cmd.starts_with("allow ") || cmd.starts_with("always") || cmd == "deny" || cmd.starts_with("deny ") {
+    if cmd == "allow"
+        || cmd == "always"
+        || cmd.starts_with("allow ")
+        || cmd.starts_with("always")
+        || cmd == "deny"
+        || cmd.starts_with("deny ")
+    {
         let choice = match cmd.trim() {
             "allow" | "allow once" | "allow 1" => Some(crate::permissions::Choice::Once),
             "always" | "allow always" | "allow 2" => Some(crate::permissions::Choice::Always),
@@ -1457,7 +1599,10 @@ async fn handle_command(
             _ => None,
         };
         let Some(choice) = choice else {
-            history.push(HistoryEntry::new(Role::System, "Использование: /allow once | /allow always | /deny"));
+            history.push(HistoryEntry::new(
+                Role::System,
+                "Использование: /allow once | /allow always | /deny",
+            ));
             return false;
         };
         // Нельзя брать `agent.try_lock()` здесь: воркер держит этот лок на
@@ -1484,7 +1629,10 @@ async fn handle_command(
             if let Ok(a) = agent.try_lock() {
                 a.engine.clear_session_rules();
             }
-            history.push(HistoryEntry::new(Role::System, "Все 'всегда разрешено' забыты (правила config.toml остались)."));
+            history.push(HistoryEntry::new(
+                Role::System,
+                "Все 'всегда разрешено' забыты (правила config.toml остались).",
+            ));
             return false;
         }
         if let Some(add_args) = cmd.strip_prefix("permissions add ") {
@@ -1499,7 +1647,10 @@ async fn handle_command(
                 "ask" => crate::permissions::RuleAction::Ask,
                 "deny" => crate::permissions::RuleAction::Deny,
                 other => {
-                    history.push(HistoryEntry::new(Role::Error, format!("Неизвестное действие '{other}' (allow|ask|deny)")));
+                    history.push(HistoryEntry::new(
+                        Role::Error,
+                        format!("Неизвестное действие '{other}' (allow|ask|deny)"),
+                    ));
                     return false;
                 }
             };
@@ -1507,7 +1658,10 @@ async fn handle_command(
                 a.engine.add_session_rule(tool, pattern, action);
                 history.push(HistoryEntry::new(Role::System, format!("✅ Правило добавлено: {tool} '{pattern}' → {} (действует до конца сессии; для постоянного — [[permissions.rules]] в config.toml)", action.as_str())));
             } else {
-                history.push(HistoryEntry::new(Role::System, "Агент занят — попробуйте ещё раз чуть позже."));
+                history.push(HistoryEntry::new(
+                    Role::System,
+                    "Агент занят — попробуйте ещё раз чуть позже.",
+                ));
             }
             return false;
         }
@@ -1515,7 +1669,10 @@ async fn handle_command(
         // 1) Правила движка: дефолты + конфиг + сессия.
         if let Ok(a) = agent.try_lock() {
             let rules = a.engine.list_rules();
-            lines.push_str(&format!("Правила разрешений ({}) — последнее совпадение выигрывает:\n", rules.len()));
+            lines.push_str(&format!(
+                "Правила разрешений ({}) — последнее совпадение выигрывает:\n",
+                rules.len()
+            ));
             for (tool, pattern, action, is_session) in &rules {
                 let mark = if *is_session { " [сессия]" } else { "" };
                 let icon = match action.as_str() {
@@ -1529,7 +1686,10 @@ async fn handle_command(
             // 2) Классические always-ключи (кеш ответов «всегда»).
             let keys = permissions.list_always();
             if !keys.is_empty() {
-                lines.push_str(&format!("\nРазрешено всегда (сессия):\n  • {}\n", keys.join("\n  • ")));
+                lines.push_str(&format!(
+                    "\nРазрешено всегда (сессия):\n  • {}\n",
+                    keys.join("\n  • ")
+                ));
             }
             // 3) Audit trail — последние решения.
             let log = a.state.list_permission_log(15);
@@ -1539,7 +1699,9 @@ async fn handle_command(
                     let short_ts = ts.get(11..19).unwrap_or(ts);
                     let short_key = crate::truncate_chars(key, 60);
                     let src = crate::truncate_chars(source, 40);
-                    lines.push_str(&format!("  {short_ts} [{action}] {tool}: {short_key} ({src})\n"));
+                    lines.push_str(&format!(
+                        "  {short_ts} [{action}] {tool}: {short_key} ({src})\n"
+                    ));
                 }
             }
         } else {
@@ -1575,7 +1737,10 @@ async fn handle_command(
         let agent_clone = agent.clone();
         let tx_clone = tx.clone();
         tokio::spawn(async move {
-            let _ = tx_clone.send(ReplMsg::Update(HistoryEntry::new(Role::System, "Перечитываю ~/.hephaestus/mcp.toml…")));
+            let _ = tx_clone.send(ReplMsg::Update(HistoryEntry::new(
+                Role::System,
+                "Перечитываю ~/.hephaestus/mcp.toml…",
+            )));
             let (registry, mcp) = {
                 let a = agent_clone.lock().await;
                 (a.shared_tools(), a.mcp.clone())
@@ -1590,10 +1755,16 @@ async fn handle_command(
                         lines.push(format!("{} [{}]: {}", mark, report.name, report.detail));
                     }
                 }
-                Ok(_) => lines.push("Конфиг пуст — добавьте серверы в ~/.hephaestus/mcp.toml (там есть примеры).".to_string()),
+                Ok(_) => lines.push(
+                    "Конфиг пуст — добавьте серверы в ~/.hephaestus/mcp.toml (там есть примеры)."
+                        .to_string(),
+                ),
                 Err(e) => lines.push(format!("❌ {}", e)),
             }
-            let _ = tx_clone.send(ReplMsg::Done(HistoryEntry::new(Role::System, format!("MCP reload:\n{}", lines.join("\n")))));
+            let _ = tx_clone.send(ReplMsg::Done(HistoryEntry::new(
+                Role::System,
+                format!("MCP reload:\n{}", lines.join("\n")),
+            )));
         });
         *busy_out = true;
         return false;
@@ -1656,12 +1827,18 @@ async fn handle_command(
         }
         "reset" => {
             if busy {
-                history.push(HistoryEntry::new(Role::System, "Нельзя сбросить историю, пока агент отвечает — подождите."));
+                history.push(HistoryEntry::new(
+                    Role::System,
+                    "Нельзя сбросить историю, пока агент отвечает — подождите.",
+                ));
             } else if let Ok(a) = agent.try_lock() {
                 a.reset().await;
                 history.push(HistoryEntry::new(Role::System, "История диалога очищена."));
             } else {
-                history.push(HistoryEntry::new(Role::System, "Агент занят — попробуйте ещё раз чуть позже."));
+                history.push(HistoryEntry::new(
+                    Role::System,
+                    "Агент занят — попробуйте ещё раз чуть позже.",
+                ));
             }
         }
         "save" => match agent.try_lock() {
@@ -1670,49 +1847,87 @@ async fn handle_command(
                 // Канонический стор (state.db) уже актуален — chat() пишет
                 // инкрементально. /save — это легаси-экспорт в session.json.
                 match session_store::save(&msgs) {
-                    Ok(path) => history.push(HistoryEntry::new(Role::System, format!("Сессия сохранена (экспорт JSON): {}", path.display()))),
-                    Err(e) => history.push(HistoryEntry::new(Role::Error, format!("Не удалось сохранить сессию: {}", e))),
+                    Ok(path) => history.push(HistoryEntry::new(
+                        Role::System,
+                        format!("Сессия сохранена (экспорт JSON): {}", path.display()),
+                    )),
+                    Err(e) => history.push(HistoryEntry::new(
+                        Role::Error,
+                        format!("Не удалось сохранить сессию: {}", e),
+                    )),
                 }
             }
-            Err(_) => history.push(HistoryEntry::new(Role::System, "Агент занят — попробуйте ещё раз чуть позже.")),
+            Err(_) => history.push(HistoryEntry::new(
+                Role::System,
+                "Агент занят — попробуйте ещё раз чуть позже.",
+            )),
         },
         "load" => match session_store::load() {
             Some(data) => match agent.try_lock() {
                 Ok(mut a) => {
                     let count = data.messages.len();
                     for msg in &data.messages {
-                        history.push(HistoryEntry::new(llm_role_to_repl_role(&msg.role), msg.content.clone()));
+                        history.push(HistoryEntry::new(
+                            llm_role_to_repl_role(&msg.role),
+                            msg.content.clone(),
+                        ));
                     }
                     // load_messages синхронизирует и память, и каноническую БД.
                     a.load_messages(data.messages).await;
-                    history.push(HistoryEntry::new(Role::System, format!("── Загружена сессия: {} сообщений ──", count)));
+                    history.push(HistoryEntry::new(
+                        Role::System,
+                        format!("── Загружена сессия: {} сообщений ──", count),
+                    ));
                 }
-                Err(_) => history.push(HistoryEntry::new(Role::System, "Агент занят — попробуйте ещё раз чуть позже.")),
+                Err(_) => history.push(HistoryEntry::new(
+                    Role::System,
+                    "Агент занят — попробуйте ещё раз чуть позже.",
+                )),
             },
-            None => history.push(HistoryEntry::new(Role::System, "Сохранённая сессия не найдена.")),
+            None => history.push(HistoryEntry::new(
+                Role::System,
+                "Сохранённая сессия не найдена.",
+            )),
         },
         "tools" => match agent.try_lock() {
             Ok(a) => {
                 let meta = a.tool_metadata();
                 let mut lines = vec![format!("Зарегистрированные инструменты ({}):", meta.len())];
                 for m in meta {
-                    lines.push(format!("  {:<24} v{}  (schema v{})", m.name, m.version, m.schema_version));
+                    lines.push(format!(
+                        "  {:<24} v{}  (schema v{})",
+                        m.name, m.version, m.schema_version
+                    ));
                 }
                 history.push(HistoryEntry::new(Role::System, lines.join("\n")));
             }
-            Err(_) => history.push(HistoryEntry::new(Role::System, "Агент занят — попробуйте ещё раз чуть позже.")),
+            Err(_) => history.push(HistoryEntry::new(
+                Role::System,
+                "Агент занят — попробуйте ещё раз чуть позже.",
+            )),
         },
         "stats" => match agent.try_lock() {
             Ok(a) => {
                 let report = a.stats_report().await;
-                history.push(HistoryEntry::new(Role::System, format!("Статистика:\n{}", report)));
+                history.push(HistoryEntry::new(
+                    Role::System,
+                    format!("Статистика:\n{}", report),
+                ));
             }
-            Err(_) => history.push(HistoryEntry::new(Role::System, "Агент занят — попробуйте ещё раз чуть позже.")),
+            Err(_) => history.push(HistoryEntry::new(
+                Role::System,
+                "Агент занят — попробуйте ещё раз чуть позже.",
+            )),
         },
-        "toolcalls" => match agent.try_lock() {            Ok(a) => {
+        "toolcalls" => match agent.try_lock() {
+            Ok(a) => {
                 let rows = a.unfinished_tool_calls();
                 let all = a.state.list_tool_calls(a.session_id());
-                let mut lines = vec![format!("Tool-вызовы сессии #{} (всего {}):", a.session_id(), all.len())];
+                let mut lines = vec![format!(
+                    "Tool-вызовы сессии #{} (всего {}):",
+                    a.session_id(),
+                    all.len()
+                )];
                 let tail: Vec<_> = all.iter().rev().take(25).collect();
                 for tc in tail.into_iter().rev() {
                     let mark = match tc.status.as_str() {
@@ -1721,7 +1936,8 @@ async fn handle_command(
                         "running" => "⏳",
                         _ => "🕐",
                     };
-                    let mut line = format!("  {} [{}] {} ({})", mark, tc.status, tc.name, tc.call_id);
+                    let mut line =
+                        format!("  {} [{}] {} ({})", mark, tc.status, tc.name, tc.call_id);
                     if let Some(e) = &tc.error {
                         let short = crate::truncate_chars(e, 80);
                         line.push_str(&format!(" — {}", short));
@@ -1730,20 +1946,32 @@ async fn handle_command(
                 }
                 let pending: Vec<_> = rows.iter().filter(|r| r.status != "error").collect();
                 if !pending.is_empty() {
-                    lines.push(format!("⚠️ Недоделанных (pending/running): {}", pending.len()));
+                    lines.push(format!(
+                        "⚠️ Недоделанных (pending/running): {}",
+                        pending.len()
+                    ));
                 }
                 history.push(HistoryEntry::new(Role::System, lines.join("\n")));
             }
-            Err(_) => history.push(HistoryEntry::new(Role::System, "Агент занят — попробуйте ещё раз чуть позже.")),
+            Err(_) => history.push(HistoryEntry::new(
+                Role::System,
+                "Агент занят — попробуйте ещё раз чуть позже.",
+            )),
         },
         "compress" => {
             if busy {
                 history.push(HistoryEntry::new(Role::System, "Агент занят — подождите."));
             } else if let Ok(mut a) = agent.try_lock() {
                 a.compress_context_if_needed().await;
-                history.push(HistoryEntry::new(Role::System, "Сжатие контекста запрошено (сработает, если история достаточно большая)."));
+                history.push(HistoryEntry::new(
+                    Role::System,
+                    "Сжатие контекста запрошено (сработает, если история достаточно большая).",
+                ));
             } else {
-                history.push(HistoryEntry::new(Role::System, "Агент занят — попробуйте ещё раз чуть позже."));
+                history.push(HistoryEntry::new(
+                    Role::System,
+                    "Агент занят — попробуйте ещё раз чуть позже.",
+                ));
             }
         }
         "sessions" => {
@@ -1753,7 +1981,10 @@ async fn handle_command(
             let args_str = cmd.strip_prefix("sessions ").unwrap_or("");
             let rest: Vec<&str> = args_str.split_whitespace().collect();
             if busy {
-                history.push(HistoryEntry::new(Role::System, "Нельзя переключать сессии, пока агент отвечает."));
+                history.push(HistoryEntry::new(
+                    Role::System,
+                    "Нельзя переключать сессии, пока агент отвечает.",
+                ));
                 return false;
             }
             match rest.first().map(|s| *s) {
@@ -1767,24 +1998,42 @@ async fn handle_command(
                             let title = crate::truncate_chars(&s.title, 60);
                             lines.push(format!(
                                 "  {} #{:<4} {} — {} сообщ. — {}/{} — {}",
-                                mark, s.id, s.updated_at.get(0..16).unwrap_or(""), s.message_count, s.provider, s.model, title
+                                mark,
+                                s.id,
+                                s.updated_at.get(0..16).unwrap_or(""),
+                                s.message_count,
+                                s.provider,
+                                s.model,
+                                title
                             ));
                         }
                         lines.push(String::new());
-                        lines.push("Открыть: /sessions open <номер>  Поиск: /sessions find <текст>".to_string());
+                        lines.push(
+                            "Открыть: /sessions open <номер>  Поиск: /sessions find <текст>"
+                                .to_string(),
+                        );
                         history.push(HistoryEntry::new(Role::System, lines.join("\n")));
                     } else {
-                        history.push(HistoryEntry::new(Role::System, "Агент занят — попробуйте ещё раз чуть позже."));
+                        history.push(HistoryEntry::new(
+                            Role::System,
+                            "Агент занят — попробуйте ещё раз чуть позже.",
+                        ));
                     }
                 }
                 Some("find") => {
                     let query = args_str.strip_prefix("find ").unwrap_or("").trim();
                     if query.is_empty() {
-                        history.push(HistoryEntry::new(Role::Error, "Формат: /sessions find <текст>"));
+                        history.push(HistoryEntry::new(
+                            Role::Error,
+                            "Формат: /sessions find <текст>",
+                        ));
                     } else if let Ok(a) = agent.try_lock() {
                         let hits = a.state.search_sessions(query, 10);
                         if hits.is_empty() {
-                            history.push(HistoryEntry::new(Role::System, format!("По запросу '{query}' ничего не найдено.")));
+                            history.push(HistoryEntry::new(
+                                Role::System,
+                                format!("По запросу '{query}' ничего не найдено."),
+                            ));
                         } else {
                             let list = a.state.list_sessions(50);
                             let mut lines = vec![format!("Найдено в {} сессиях:", hits.len())];
@@ -1800,17 +2049,26 @@ async fn handle_command(
                             history.push(HistoryEntry::new(Role::System, lines.join("\n")));
                         }
                     } else {
-                        history.push(HistoryEntry::new(Role::System, "Агент занят — попробуйте ещё раз чуть позже."));
+                        history.push(HistoryEntry::new(
+                            Role::System,
+                            "Агент занят — попробуйте ещё раз чуть позже.",
+                        ));
                     }
                 }
                 Some("open") => {
                     let Some(n) = rest.get(1).and_then(|s| s.parse::<i64>().ok()) else {
-                        history.push(HistoryEntry::new(Role::Error, "Формат: /sessions open <номер>"));
+                        history.push(HistoryEntry::new(
+                            Role::Error,
+                            "Формат: /sessions open <номер>",
+                        ));
                         return false;
                     };
                     if let Ok(mut a) = agent.try_lock() {
                         if !a.state.switch_to(n) {
-                            history.push(HistoryEntry::new(Role::Error, format!("Сессии #{n} не существует (см. /sessions)")));
+                            history.push(HistoryEntry::new(
+                                Role::Error,
+                                format!("Сессии #{n} не существует (см. /sessions)"),
+                            ));
                             return false;
                         }
                         let msgs = a.state.load_messages(n);
@@ -1819,14 +2077,20 @@ async fn handle_command(
                         a.load_messages(msgs).await;
                         let restored = a.state.load_messages(n);
                         for msg in &restored {
-                            history.push(HistoryEntry::new(llm_role_to_repl_role(&msg.role), msg.content.clone()));
+                            history.push(HistoryEntry::new(
+                                llm_role_to_repl_role(&msg.role),
+                                msg.content.clone(),
+                            ));
                         }
                         history.push(HistoryEntry::new(
                             Role::System,
                             format!("── Открыта сессия #{n}: {count} сообщений — продолжаем ──"),
                         ));
                     } else {
-                        history.push(HistoryEntry::new(Role::System, "Агент занят — попробуйте ещё раз чуть позже."));
+                        history.push(HistoryEntry::new(
+                            Role::System,
+                            "Агент занят — попробуйте ещё раз чуть позже.",
+                        ));
                     }
                 }
                 Some(other) => {
@@ -1834,7 +2098,8 @@ async fn handle_command(
                 }
             }
         }
-        "memory" => {            // /memory            — список стейдж-записей фоновых задач
+        "memory" => {
+            // /memory            — список стейдж-записей фоновых задач
             // /memory approve N  — перенести запись N в постоянную память
             // /memory reject N   — отклонить
             let args_str = cmd.strip_prefix("memory ").unwrap_or("");
@@ -1854,8 +2119,9 @@ async fn handle_command(
                             let first = std::fs::read_to_string(p)
                                 .ok()
                                 .and_then(|t| {
-                                    t.lines().find(|l| l.starts_with("description:"))
-                                        .map(|d| d.trim_start_matches("description:").trim().to_string())
+                                    t.lines().find(|l| l.starts_with("description:")).map(|d| {
+                                        d.trim_start_matches("description:").trim().to_string()
+                                    })
                                 })
                                 .unwrap_or_default();
                             lines.push(format!("  {}. {} — {}", i + 1, name, first));
@@ -1870,25 +2136,40 @@ async fn handle_command(
                     let key = rest.get(1).copied().unwrap_or("");
                     let pending = crate::memory_tools::pending_memory_files();
                     let target: Option<String> = if let Ok(n) = key.parse::<usize>() {
-                        pending.get(n.saturating_sub(1)).and_then(|p| p.file_stem().map(|s| s.to_string_lossy().to_string()))
+                        pending
+                            .get(n.saturating_sub(1))
+                            .and_then(|p| p.file_stem().map(|s| s.to_string_lossy().to_string()))
                     } else {
                         pending
                             .iter()
-                            .find(|p| p.file_stem().map(|s| s.to_string_lossy() == key).unwrap_or(false))
+                            .find(|p| {
+                                p.file_stem()
+                                    .map(|s| s.to_string_lossy() == key)
+                                    .unwrap_or(false)
+                            })
                             .and_then(|p| p.file_stem().map(|s| s.to_string_lossy().to_string()))
                     };
                     let Some(name) = target else {
-                        history.push(HistoryEntry::new(Role::Error, format!("Запись '{}' не найдена (см. /memory)", key)));
+                        history.push(HistoryEntry::new(
+                            Role::Error,
+                            format!("Запись '{}' не найдена (см. /memory)", key),
+                        ));
                         return false;
                     };
                     if is_approve {
                         match crate::memory_tools::approve_pending(&name) {
-                            Ok(_) => history.push(HistoryEntry::new(Role::System, format!("✅ Факт '{name}' перенесён в постоянную память."))),
+                            Ok(_) => history.push(HistoryEntry::new(
+                                Role::System,
+                                format!("✅ Факт '{name}' перенесён в постоянную память."),
+                            )),
                             Err(e) => history.push(HistoryEntry::new(Role::Error, e)),
                         }
                     } else {
                         match crate::memory_tools::reject_pending(&name) {
-                            Ok(_) => history.push(HistoryEntry::new(Role::System, format!("🗑 Факт '{name}' отклонён и удалён."))),
+                            Ok(_) => history.push(HistoryEntry::new(
+                                Role::System,
+                                format!("🗑 Факт '{name}' отклонён и удалён."),
+                            )),
                             Err(e) => history.push(HistoryEntry::new(Role::Error, e)),
                         }
                     }
@@ -1900,22 +2181,34 @@ async fn handle_command(
         }
         "undo" => {
             if busy {
-                history.push(HistoryEntry::new(Role::System, "Нельзя откатывать, пока агент работает — подождите завершения хода."));
+                history.push(HistoryEntry::new(
+                    Role::System,
+                    "Нельзя откатывать, пока агент работает — подождите завершения хода.",
+                ));
             } else if let Ok(a) = agent.try_lock() {
                 match a.snapshots.undo_last() {
                     Ok(report) => {
                         history.push(HistoryEntry::new(Role::Diff, report));
                         history.push(HistoryEntry::new(Role::System, "⚠️ В диалоге агенту стоит напомнить, что изменения отменены — или начните новый ход с уточнением."));
                     }
-                    Err(e) => history.push(HistoryEntry::new(Role::Error, format!("Undo не удался: {}", e))),
+                    Err(e) => history.push(HistoryEntry::new(
+                        Role::Error,
+                        format!("Undo не удался: {}", e),
+                    )),
                 }
             } else {
-                history.push(HistoryEntry::new(Role::System, "Агент занят — попробуйте ещё раз чуть позже."));
+                history.push(HistoryEntry::new(
+                    Role::System,
+                    "Агент занят — попробуйте ещё раз чуть позже.",
+                ));
             }
         }
         "" => {}
         other => {
-            history.push(HistoryEntry::new(Role::Error, format!("Неизвестная команда: /{} (см. /help)", other)));
+            history.push(HistoryEntry::new(
+                Role::Error,
+                format!("Неизвестная команда: /{} (см. /help)", other),
+            ));
         }
     }
     false
@@ -1931,7 +2224,12 @@ fn handle_provider_list(history: &mut Vec<HistoryEntry>) {
             },
             None => "ключ не нужен".to_string(),
         };
-        lines.push(format!("  {}) {} — {}", i + 1, p.display_name(), key_status));
+        lines.push(format!(
+            "  {}) {} — {}",
+            i + 1,
+            p.display_name(),
+            key_status
+        ));
     }
 
     // Сохранённые профили — см. config.rs. "/provider save <имя>" сохраняет
@@ -1941,7 +2239,10 @@ fn handle_provider_list(history: &mut Vec<HistoryEntry>) {
         _ => Vec::new(),
     };
     if profile_names.is_empty() {
-        lines.push("\nСохранённых профилей нет. /provider save <имя> — сохранить текущее подключение.".to_string());
+        lines.push(
+            "\nСохранённых профилей нет. /provider save <имя> — сохранить текущее подключение."
+                .to_string(),
+        );
     } else {
         lines.push("\nСохранённые профили (/provider use <имя>):".to_string());
         for name in profile_names {
@@ -1950,13 +2251,23 @@ fn handle_provider_list(history: &mut Vec<HistoryEntry>) {
         lines.push("Удалить: /provider forget <имя>".to_string());
     }
 
-    lines.push(format!("\nКонфиг: {}", crate::config::AgentConfig::config_file_path()));
+    lines.push(format!(
+        "\nКонфиг: {}",
+        crate::config::AgentConfig::config_file_path()
+    ));
     history.push(HistoryEntry::new(Role::System, lines.join("\n")));
 }
 
-async fn handle_provider_save(name: &str, agent: &Arc<Mutex<Agent>>, history: &mut Vec<HistoryEntry>) -> bool {
+async fn handle_provider_save(
+    name: &str,
+    agent: &Arc<Mutex<Agent>>,
+    history: &mut Vec<HistoryEntry>,
+) -> bool {
     if name.is_empty() {
-        history.push(HistoryEntry::new(Role::System, "Использование: /provider save <имя>"));
+        history.push(HistoryEntry::new(
+            Role::System,
+            "Использование: /provider save <имя>",
+        ));
         return false;
     }
     // Само подключение (провайдер/модель/base_url/ключ) уже лежит в
@@ -1967,27 +2278,57 @@ async fn handle_provider_save(name: &str, agent: &Arc<Mutex<Agent>>, history: &m
         crate::config::LoadResult::Loaded(mut cfg) => match cfg.save_profile(name) {
             Ok(_) => history.push(HistoryEntry::new(
                 Role::System,
-                format!("✅ Профиль '{}' сохранён: {}/{}{}", name, cfg.provider, cfg.model, cfg.base_url.as_deref().map(|u| format!(" ({})", u)).unwrap_or_default()),
+                format!(
+                    "✅ Профиль '{}' сохранён: {}/{}{}",
+                    name,
+                    cfg.provider,
+                    cfg.model,
+                    cfg.base_url
+                        .as_deref()
+                        .map(|u| format!(" ({})", u))
+                        .unwrap_or_default()
+                ),
             )),
-            Err(e) => history.push(HistoryEntry::new(Role::Error, format!("Не удалось сохранить профиль: {}", e))),
+            Err(e) => history.push(HistoryEntry::new(
+                Role::Error,
+                format!("Не удалось сохранить профиль: {}", e),
+            )),
         },
-        _ => history.push(HistoryEntry::new(Role::Error, "Конфиг пуст или повреждён — сначала подключитесь через /provider.".to_string())),
+        _ => history.push(HistoryEntry::new(
+            Role::Error,
+            "Конфиг пуст или повреждён — сначала подключитесь через /provider.".to_string(),
+        )),
     }
     false
 }
 
 async fn handle_provider_forget(name: &str, history: &mut Vec<HistoryEntry>) -> bool {
     if name.is_empty() {
-        history.push(HistoryEntry::new(Role::System, "Использование: /provider forget <имя>"));
+        history.push(HistoryEntry::new(
+            Role::System,
+            "Использование: /provider forget <имя>",
+        ));
         return false;
     }
     match crate::config::AgentConfig::load() {
         crate::config::LoadResult::Loaded(mut cfg) => match cfg.forget_profile(name) {
-            Ok(true) => history.push(HistoryEntry::new(Role::System, format!("Профиль '{}' удалён.", name))),
-            Ok(false) => history.push(HistoryEntry::new(Role::System, format!("Профиль '{}' не найден.", name))),
-            Err(e) => history.push(HistoryEntry::new(Role::Error, format!("Не удалось сохранить конфиг: {}", e))),
+            Ok(true) => history.push(HistoryEntry::new(
+                Role::System,
+                format!("Профиль '{}' удалён.", name),
+            )),
+            Ok(false) => history.push(HistoryEntry::new(
+                Role::System,
+                format!("Профиль '{}' не найден.", name),
+            )),
+            Err(e) => history.push(HistoryEntry::new(
+                Role::Error,
+                format!("Не удалось сохранить конфиг: {}", e),
+            )),
         },
-        _ => history.push(HistoryEntry::new(Role::System, "Профилей нет — конфиг пуст.".to_string())),
+        _ => history.push(HistoryEntry::new(
+            Role::System,
+            "Профилей нет — конфиг пуст.".to_string(),
+        )),
     }
     false
 }
@@ -1998,22 +2339,37 @@ fn spawn_provider_use(name: &str, agent: &Arc<Mutex<Agent>>, tx: &mpsc::Unbounde
     let tx = tx.clone();
     tokio::spawn(async move {
         if name.is_empty() {
-            let _ = tx.send(ReplMsg::Done(HistoryEntry::new(Role::System, "Использование: /provider use <имя>. Список: /provider")));
+            let _ = tx.send(ReplMsg::Done(HistoryEntry::new(
+                Role::System,
+                "Использование: /provider use <имя>. Список: /provider",
+            )));
             return;
         }
         let cfg = match crate::config::AgentConfig::load() {
             crate::config::LoadResult::Loaded(cfg) => cfg,
             _ => {
-                let _ = tx.send(ReplMsg::Done(HistoryEntry::new(Role::Error, "Конфиг пуст или повреждён — сохранённых профилей нет.")));
+                let _ = tx.send(ReplMsg::Done(HistoryEntry::new(
+                    Role::Error,
+                    "Конфиг пуст или повреждён — сохранённых профилей нет.",
+                )));
                 return;
             }
         };
         let Some(profile) = cfg.profiles.get(&name).cloned() else {
-            let _ = tx.send(ReplMsg::Done(HistoryEntry::new(Role::Error, format!("Профиль '{}' не найден. Список: /provider", name))));
+            let _ = tx.send(ReplMsg::Done(HistoryEntry::new(
+                Role::Error,
+                format!("Профиль '{}' не найден. Список: /provider", name),
+            )));
             return;
         };
         let Some(provider) = LLMProvider::from_str(&profile.provider) else {
-            let _ = tx.send(ReplMsg::Done(HistoryEntry::new(Role::Error, format!("Профиль '{}' повреждён: неизвестный провайдер '{}'.", name, profile.provider))));
+            let _ = tx.send(ReplMsg::Done(HistoryEntry::new(
+                Role::Error,
+                format!(
+                    "Профиль '{}' повреждён: неизвестный провайдер '{}'.",
+                    name, profile.provider
+                ),
+            )));
             return;
         };
         apply_llm_switch(
@@ -2026,7 +2382,8 @@ fn spawn_provider_use(name: &str, agent: &Arc<Mutex<Agent>>, tx: &mpsc::Unbounde
             Some(profile.extra_body),
             &agent,
             &tx,
-        ).await;
+        )
+        .await;
     });
 }
 
@@ -2062,7 +2419,9 @@ fn split_args(s: &str) -> Vec<String> {
 /// задан в CUSTOM_BASE_URL; проверка этого выполняется в `to_llm_config`.
 /// Флаги позволяют убрать неоднозначность и принимать URL/ключ в любом
 /// порядке: `--url <...> --key <...>`.
-fn parse_custom_connection_args(parts: &[String]) -> Result<(Option<String>, Option<String>), String> {
+fn parse_custom_connection_args(
+    parts: &[String],
+) -> Result<(Option<String>, Option<String>), String> {
     let mut base_url = None;
     let mut api_key = None;
 
@@ -2070,7 +2429,9 @@ fn parse_custom_connection_args(parts: &[String]) -> Result<(Option<String>, Opt
         let mut i = 0;
         while i < parts.len() {
             let flag = &parts[i];
-            let value = parts.get(i + 1).filter(|v| !v.starts_with("--"))
+            let value = parts
+                .get(i + 1)
+                .filter(|v| !v.starts_with("--"))
                 .ok_or_else(|| format!("После '{}' требуется значение.", flag))?;
             match flag.as_str() {
                 "--url" | "--base-url" if base_url.is_none() => base_url = Some(value.clone()),
@@ -2078,7 +2439,12 @@ fn parse_custom_connection_args(parts: &[String]) -> Result<(Option<String>, Opt
                 "--url" | "--base-url" | "--key" | "--api-key" => {
                     return Err(format!("Параметр '{}' указан повторно.", flag));
                 }
-                _ => return Err(format!("Неизвестный параметр '{}'. Используйте --url и/или --key.", flag)),
+                _ => {
+                    return Err(format!(
+                        "Неизвестный параметр '{}'. Используйте --url и/или --key.",
+                        flag
+                    ))
+                }
             }
             i += 2;
         }
@@ -2111,13 +2477,19 @@ fn spawn_model_list(agent: &Arc<Mutex<Agent>>, tx: &mpsc::UnboundedSender<ReplMs
                 (p.to_string(), m.to_string())
             }
             Err(_) => {
-                let _ = tx.send(ReplMsg::Done(HistoryEntry::new(Role::System, "Агент занят — попробуйте ещё раз чуть позже.")));
+                let _ = tx.send(ReplMsg::Done(HistoryEntry::new(
+                    Role::System,
+                    "Агент занят — попробуйте ещё раз чуть позже.",
+                )));
                 return;
             }
         };
         let _ = tx.send(ReplMsg::Update(HistoryEntry::new(
             Role::System,
-            format!("Текущая модель: {}/{}\n\nИщу доступные локальные/облачные модели…", provider, model),
+            format!(
+                "Текущая модель: {}/{}\n\nИщу доступные локальные/облачные модели…",
+                provider, model
+            ),
         )));
         // model_detector.rs — реальное обнаружение того, что сейчас
         // доступно (Ollama/KoboldCPP на localhost + облачные по
@@ -2125,12 +2497,19 @@ fn spawn_model_list(agent: &Arc<Mutex<Agent>>, tx: &mpsc::UnboundedSender<ReplMs
         let detected = crate::model_detector::describe_available_models().await;
         let _ = tx.send(ReplMsg::Done(HistoryEntry::new(
             Role::System,
-            format!("{}\n\nПереключить: /model <имя_модели>  (провайдер: /provider <имя>)", detected),
+            format!(
+                "{}\n\nПереключить: /model <имя_модели>  (провайдер: /provider <имя>)",
+                detected
+            ),
         )));
     });
 }
 
-fn spawn_provider_switch(arg: &str, agent: &Arc<Mutex<Agent>>, tx: &mpsc::UnboundedSender<ReplMsg>) {
+fn spawn_provider_switch(
+    arg: &str,
+    agent: &Arc<Mutex<Agent>>,
+    tx: &mpsc::UnboundedSender<ReplMsg>,
+) {
     if arg.is_empty() {
         let _ = tx.send(ReplMsg::Done(HistoryEntry::new(
             Role::System,
@@ -2157,7 +2536,10 @@ fn spawn_provider_switch(arg: &str, agent: &Arc<Mutex<Agent>>, tx: &mpsc::Unboun
     let Some(provider) = provider else {
         let tx = tx.clone();
         tokio::spawn(async move {
-            let _ = tx.send(ReplMsg::Done(HistoryEntry::new(Role::Error, format!("Неизвестный провайдер: '{}'. Список: /provider", selector))));
+            let _ = tx.send(ReplMsg::Done(HistoryEntry::new(
+                Role::Error,
+                format!("Неизвестный провайдер: '{}'. Список: /provider", selector),
+            )));
         });
         return;
     };
@@ -2180,7 +2562,18 @@ fn spawn_provider_switch(arg: &str, agent: &Arc<Mutex<Agent>>, tx: &mpsc::Unboun
     let agent = agent.clone();
     let tx = tx.clone();
     tokio::spawn(async move {
-        apply_llm_switch(provider, model, explicit_base_url, explicit_api_key, None, None, None, &agent, &tx).await;
+        apply_llm_switch(
+            provider,
+            model,
+            explicit_base_url,
+            explicit_api_key,
+            None,
+            None,
+            None,
+            &agent,
+            &tx,
+        )
+        .await;
     });
 }
 
@@ -2188,7 +2581,10 @@ fn spawn_model_switch(arg: &str, agent: &Arc<Mutex<Agent>>, tx: &mpsc::Unbounded
     if arg.is_empty() {
         let tx = tx.clone();
         tokio::spawn(async move {
-            let _ = tx.send(ReplMsg::Done(HistoryEntry::new(Role::System, "Использование: /model <имя модели>. Список доступных: /model")));
+            let _ = tx.send(ReplMsg::Done(HistoryEntry::new(
+                Role::System,
+                "Использование: /model <имя модели>. Список доступных: /model",
+            )));
         });
         return;
     }
@@ -2202,7 +2598,10 @@ fn spawn_model_switch(arg: &str, agent: &Arc<Mutex<Agent>>, tx: &mpsc::Unbounded
                 LLMProvider::from_str(p_str).unwrap_or(LLMProvider::Ollama)
             }
             Err(_) => {
-                let _ = tx.send(ReplMsg::Done(HistoryEntry::new(Role::System, "Агент занят — попробуйте ещё раз чуть позже.")));
+                let _ = tx.send(ReplMsg::Done(HistoryEntry::new(
+                    Role::System,
+                    "Агент занят — попробуйте ещё раз чуть позже.",
+                )));
                 return;
             }
         };
@@ -2236,14 +2635,21 @@ async fn apply_llm_switch(
     // делает рабочими оба сценария: «новый URL + прежний ключ» и «новый
     // ключ + прежний URL».
     let saved = match crate::config::AgentConfig::load() {
-        crate::config::LoadResult::Loaded(saved) if saved.provider == provider.as_str() => Some(saved),
+        crate::config::LoadResult::Loaded(saved) if saved.provider == provider.as_str() => {
+            Some(saved)
+        }
         _ => None,
     };
     let resolved_base_url = base_url
         .or_else(|| saved.as_ref().and_then(|cfg| cfg.base_url.clone()))
         .or_else(|| provider.default_base_url().map(|s| s.to_string()));
     let resolved_api_key = api_key
-        .or_else(|| profile_key_env.as_ref().and_then(|key_env| key_env.as_deref()).and_then(|name| std::env::var(name).ok()))
+        .or_else(|| {
+            profile_key_env
+                .as_ref()
+                .and_then(|key_env| key_env.as_deref())
+                .and_then(|name| std::env::var(name).ok())
+        })
         .or_else(|| saved.and_then(|cfg| cfg.custom_api_key));
 
     // ИСПРАВЛЕНО: раньше здесь строился НОВЫЙ AgentConfig с пустыми
@@ -2287,14 +2693,25 @@ async fn apply_llm_switch(
         }
     };
 
-    let _ = tx.send(ReplMsg::Update(HistoryEntry::new(Role::System, format!("Проверяю подключение к {}/{}…", provider.as_str(), model))));
+    let _ = tx.send(ReplMsg::Update(HistoryEntry::new(
+        Role::System,
+        format!("Проверяю подключение к {}/{}…", provider.as_str(), model),
+    )));
 
     let probe_client = crate::llm::create_llm_client(llm_config.clone());
     let probe = vec![LLMMessage::user("ping".to_string())];
-    if let Err(e) = probe_client.complete(&probe, Some("Ответь одним словом: pong")).await {
+    if let Err(e) = probe_client
+        .complete(&probe, Some("Ответь одним словом: pong"))
+        .await
+    {
         let _ = tx.send(ReplMsg::Done(HistoryEntry::new(
             Role::Error,
-            format!("Не удалось подключиться к {}/{}: {}\nПрежняя модель агента не тронута.", provider.as_str(), model, e),
+            format!(
+                "Не удалось подключиться к {}/{}: {}\nПрежняя модель агента не тронута.",
+                provider.as_str(),
+                model,
+                e
+            ),
         )));
         return;
     }
@@ -2302,15 +2719,32 @@ async fn apply_llm_switch(
     let mut a = agent.lock().await;
     a.reconfigure_llm(llm_config);
     let msg = match cfg.save() {
-        Ok(_) => format!("✅ Подключено: {}/{} (сохранено в {})", provider.as_str(), model, crate::config::AgentConfig::config_file_path()),
-        Err(e) => format!("✅ Подключено: {}/{} (не удалось сохранить конфиг: {})", provider.as_str(), model, e),
+        Ok(_) => format!(
+            "✅ Подключено: {}/{} (сохранено в {})",
+            provider.as_str(),
+            model,
+            crate::config::AgentConfig::config_file_path()
+        ),
+        Err(e) => format!(
+            "✅ Подключено: {}/{} (не удалось сохранить конфиг: {})",
+            provider.as_str(),
+            model,
+            e
+        ),
     };
     let _ = tx.send(ReplMsg::Done(HistoryEntry::new(Role::System, msg)));
 }
 
-async fn handle_checkpoint_save(name: &str, agent: &Arc<Mutex<Agent>>, history: &mut Vec<HistoryEntry>) -> bool {
+async fn handle_checkpoint_save(
+    name: &str,
+    agent: &Arc<Mutex<Agent>>,
+    history: &mut Vec<HistoryEntry>,
+) -> bool {
     if name.is_empty() {
-        history.push(HistoryEntry::new(Role::System, "Использование: /checkpoint <имя>"));
+        history.push(HistoryEntry::new(
+            Role::System,
+            "Использование: /checkpoint <имя>",
+        ));
         return false;
     }
     match agent.try_lock() {
@@ -2318,15 +2752,27 @@ async fn handle_checkpoint_save(name: &str, agent: &Arc<Mutex<Agent>>, history: 
             let msgs = a.snapshot_messages().await;
             let session_messages: Vec<crate::session::Message> = msgs
                 .iter()
-                .map(|m| crate::session::Message { role: m.role.clone(), content: m.content.clone() })
+                .map(|m| crate::session::Message {
+                    role: m.role.clone(),
+                    content: m.content.clone(),
+                })
                 .collect();
             let mgr = crate::session::SessionManager::new();
             match mgr.save(&session_messages, Some(name)) {
-                Ok(id) => history.push(HistoryEntry::new(Role::System, format!("Чекпоинт сохранён: {} (восстановить: /restore {})", id, id))),
-                Err(e) => history.push(HistoryEntry::new(Role::Error, format!("Не удалось сохранить чекпоинт: {}", e))),
+                Ok(id) => history.push(HistoryEntry::new(
+                    Role::System,
+                    format!("Чекпоинт сохранён: {} (восстановить: /restore {})", id, id),
+                )),
+                Err(e) => history.push(HistoryEntry::new(
+                    Role::Error,
+                    format!("Не удалось сохранить чекпоинт: {}", e),
+                )),
             }
         }
-        Err(_) => history.push(HistoryEntry::new(Role::System, "Агент занят — попробуйте ещё раз чуть позже.")),
+        Err(_) => history.push(HistoryEntry::new(
+            Role::System,
+            "Агент занят — попробуйте ещё раз чуть позже.",
+        )),
     }
     false
 }
@@ -2369,12 +2815,24 @@ fn base64_encode(data: &[u8]) -> String {
     const TBL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
     for chunk in data.chunks(3) {
-        let b = [chunk[0], *chunk.get(1).unwrap_or(&0), *chunk.get(2).unwrap_or(&0)];
+        let b = [
+            chunk[0],
+            *chunk.get(1).unwrap_or(&0),
+            *chunk.get(2).unwrap_or(&0),
+        ];
         let n = ((b[0] as u32) << 16) | ((b[1] as u32) << 8) | b[2] as u32;
         out.push(TBL[(n >> 18) as usize & 63] as char);
         out.push(TBL[(n >> 12) as usize & 63] as char);
-        out.push(if chunk.len() > 1 { TBL[(n >> 6) as usize & 63] as char } else { '=' });
-        out.push(if chunk.len() > 2 { TBL[n as usize & 63] as char } else { '=' });
+        out.push(if chunk.len() > 1 {
+            TBL[(n >> 6) as usize & 63] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TBL[n as usize & 63] as char
+        } else {
+            '='
+        });
     }
     out
 }
@@ -2394,7 +2852,12 @@ fn copy_via_osc52(text: &str) -> &'static str {
     use std::process::{Command, Stdio};
 
     let feed = |mut cmd: Command| -> bool {
-        match cmd.stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn() {
+        match cmd
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
             Ok(mut child) => {
                 if let Some(mut stdin) = child.stdin.take() {
                     let _ = stdin.write_all(text.as_bytes());
@@ -2438,7 +2901,11 @@ fn copy_via_osc52(text: &str) -> &'static str {
         .unwrap_or_else(|| std::env::temp_dir().join(".hephaestus-clip-holder.pid"));
     if let Ok(old) = std::fs::read_to_string(&pid_file) {
         if let Ok(pid) = old.trim().parse::<u32>() {
-            let _ = Command::new("kill").arg(pid.to_string()).stdout(Stdio::null()).stderr(Stdio::null()).status();
+            let _ = Command::new("kill")
+                .arg(pid.to_string())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
         }
     }
     const HOLDER_CODE: &str = "\
@@ -2462,7 +2929,12 @@ Gtk.main()
             c
         };
         cmd.arg("-c").arg(HOLDER_CODE).env("CLIP_TEXT", text);
-        match cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn() {
+        match cmd
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
             Ok(child) => Some(child.id()),
             Err(_) => None,
         }
@@ -2479,10 +2951,18 @@ Gtk.main()
         }
     }
     if std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty()) {
-        if feed({ let mut c = Command::new("xclip"); c.arg("-selection").arg("clipboard"); c }) {
+        if feed({
+            let mut c = Command::new("xclip");
+            c.arg("-selection").arg("clipboard");
+            c
+        }) {
             return "xclip";
         }
-        if feed({ let mut c = Command::new("xsel"); c.args(["--clipboard", "--input"]); c }) {
+        if feed({
+            let mut c = Command::new("xsel");
+            c.args(["--clipboard", "--input"]);
+            c
+        }) {
             return "xsel";
         }
     }
@@ -2504,12 +2984,22 @@ fn paste_from_clipboard() -> Option<String> {
     use std::process::{Command, Stdio};
 
     let read = |mut cmd: Command| -> Option<String> {
-        let out = cmd.stdin(Stdio::null()).stderr(Stdio::null()).output().ok()?;
+        let out = cmd
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .ok()?;
         if !out.status.success() {
             return None;
         }
-        let s = String::from_utf8_lossy(&out.stdout).trim_end_matches(['\r', '\n']).to_string();
-        if s.is_empty() { None } else { Some(s) }
+        let s = String::from_utf8_lossy(&out.stdout)
+            .trim_end_matches(['\r', '\n'])
+            .to_string();
+        if s.is_empty() {
+            None
+        } else {
+            Some(s)
+        }
     };
 
     if cfg!(windows) {
@@ -2541,10 +3031,23 @@ fn paste_from_clipboard() -> Option<String> {
 
 fn role_style(role: Role) -> (Style, &'static str) {
     match role {
-        Role::User => (Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD), "Вы"),
-        Role::Assistant => (Style::default().fg(Color::Green).add_modifier(Modifier::BOLD), "Гефест"),
+        Role::User => (
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+            "Вы",
+        ),
+        Role::Assistant => (
+            Style::default()
+                .fg(Color::Green)
+                .add_modifier(Modifier::BOLD),
+            "Гефест",
+        ),
         Role::System => (Style::default().fg(Color::DarkGray), "•"),
-        Role::Error => (Style::default().fg(Color::Red).add_modifier(Modifier::BOLD), "Ошибка"),
+        Role::Error => (
+            Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+            "Ошибка",
+        ),
         Role::Diff => (Style::default().fg(Color::DarkGray), "diff"),
     }
 }
@@ -2561,15 +3064,21 @@ fn content_line_style(line: &str, in_code: bool) -> ratatui::style::Style {
     }
     if let Some(h) = t.strip_prefix("### ") {
         let _ = h;
-        return Style::default().fg(Color::Green).add_modifier(Modifier::BOLD);
+        return Style::default()
+            .fg(Color::Green)
+            .add_modifier(Modifier::BOLD);
     }
     if let Some(h) = t.strip_prefix("## ") {
         let _ = h;
-        return Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD);
+        return Style::default()
+            .fg(Color::Cyan)
+            .add_modifier(Modifier::BOLD);
     }
     if let Some(h) = t.strip_prefix("# ") {
         let _ = h;
-        return Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD);
+        return Style::default()
+            .fg(Color::Yellow)
+            .add_modifier(Modifier::BOLD);
     }
     if t.starts_with("```") {
         return Style::default().fg(Color::DarkGray);
@@ -2578,7 +3087,9 @@ fn content_line_style(line: &str, in_code: bool) -> ratatui::style::Style {
         return Style::default().fg(Color::Blue);
     }
     if t.starts_with("> ") {
-        return Style::default().fg(Color::Gray).add_modifier(Modifier::ITALIC);
+        return Style::default()
+            .fg(Color::Gray)
+            .add_modifier(Modifier::ITALIC);
     }
     Style::default()
 }
@@ -2611,7 +3122,12 @@ fn llm_role_to_repl_role(role: &str) -> Role {
 
 fn format_duration(d: Duration) -> String {
     let secs = d.as_secs();
-    format!("{:02}:{:02}:{:02}", secs / 3600, (secs % 3600) / 60, secs % 60)
+    format!(
+        "{:02}:{:02}:{:02}",
+        secs / 3600,
+        (secs % 3600) / 60,
+        secs % 60
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2648,7 +3164,11 @@ fn draw_ui(
             if typed.contains(' ') {
                 Vec::new()
             } else {
-                COMMANDS.iter().filter(|(name, _)| name.starts_with(word)).take(6).collect()
+                COMMANDS
+                    .iter()
+                    .filter(|(name, _)| name.starts_with(word))
+                    .take(6)
+                    .collect()
             }
         }
         None => Vec::new(),
@@ -2681,12 +3201,18 @@ fn draw_ui(
             .split(area)
     };
     let chat_idx = 2;
-    let sugg_idx = if suggestions.is_empty() { None } else { Some(3) };
+    let sugg_idx = if suggestions.is_empty() {
+        None
+    } else {
+        Some(3)
+    };
     let input_idx = if suggestions.is_empty() { 3 } else { 4 };
 
     let title = Line::from(vec![Span::styled(
         " ⚡ Гефест — AI Coding Agent ",
-        Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD),
+        Style::default()
+            .fg(Color::Yellow)
+            .add_modifier(Modifier::BOLD),
     )]);
     f.render_widget(Paragraph::new(title), chunks[0]);
 
@@ -2695,19 +3221,37 @@ fn draw_ui(
     // не было вообще, узнать текущую модель можно было только по /model.
     let (tokens, llm_calls, tool_calls) = stats;
     let status = Line::from(vec![
-        Span::styled(format!(" {}/{} ", model.0, model.1), Style::default().fg(Color::Magenta)),
+        Span::styled(
+            format!(" {}/{} ", model.0, model.1),
+            Style::default().fg(Color::Magenta),
+        ),
         Span::raw("│ "),
-        Span::styled(format!("токены: {}", tokens), Style::default().fg(Color::Blue)),
+        Span::styled(
+            format!("токены: {}", tokens),
+            Style::default().fg(Color::Blue),
+        ),
         Span::raw(" │ "),
-        Span::styled(format!("LLM: {}", llm_calls), Style::default().fg(Color::Blue)),
+        Span::styled(
+            format!("LLM: {}", llm_calls),
+            Style::default().fg(Color::Blue),
+        ),
         Span::raw(" │ "),
-        Span::styled(format!("инструменты: {}", tool_calls), Style::default().fg(Color::Blue)),
+        Span::styled(
+            format!("инструменты: {}", tool_calls),
+            Style::default().fg(Color::Blue),
+        ),
         Span::raw(" │ "),
-        Span::styled(format!("сессия: {}", format_duration(uptime)), Style::default().fg(Color::DarkGray)),
+        Span::styled(
+            format!("сессия: {}", format_duration(uptime)),
+            Style::default().fg(Color::DarkGray),
+        ),
         Span::raw(" │ "),
         // Индикатор очереди запросов — виден только когда есть ожидание.
         if queue_len > 0 {
-            Span::styled(format!("📥 очередь: {}", queue_len), Style::default().fg(Color::Yellow))
+            Span::styled(
+                format!("📥 очередь: {}", queue_len),
+                Style::default().fg(Color::Yellow),
+            )
         } else {
             Span::raw("")
         },
@@ -2780,7 +3324,10 @@ fn draw_ui(
                 if entry.text.is_empty() {
                     let plain = format!("[{}] {}: (пустой ответ)", entry.time, label);
                     all_lines.push(Line::from(vec![
-                        Span::styled(format!("[{}] ", entry.time), Style::default().fg(Color::DarkGray)),
+                        Span::styled(
+                            format!("[{}] ", entry.time),
+                            Style::default().fg(Color::DarkGray),
+                        ),
                         Span::styled(format!("{}: ", label), style),
                         Span::styled("(пустой ответ)", Style::default().fg(Color::DarkGray)),
                     ]));
@@ -2813,7 +3360,10 @@ fn draw_ui(
                         for (j, piece) in pieces.into_iter().enumerate() {
                             if is_first_nl_line && j == 0 {
                                 all_lines.push(Line::from(vec![
-                                    Span::styled(format!("[{}] ", entry.time), Style::default().fg(Color::DarkGray)),
+                                    Span::styled(
+                                        format!("[{}] ", entry.time),
+                                        Style::default().fg(Color::DarkGray),
+                                    ),
                                     Span::styled(format!("{}: ", label), style),
                                     Span::styled(piece.clone(), base_style),
                                 ]));
@@ -2850,7 +3400,12 @@ fn draw_ui(
         let cut = chars.len().saturating_sub(take);
         let tail_line: String = chars[cut..].iter().collect();
         all_lines.push(Line::from(vec![
-            Span::styled("⌨ ", Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)),
+            Span::styled(
+                "⌨ ",
+                Style::default()
+                    .fg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD),
+            ),
             Span::styled(tail_line.clone(), Style::default().fg(Color::Yellow)),
         ]));
         plain_out.push(format!("⌨ {}", tail_line));
@@ -2865,8 +3420,16 @@ fn draw_ui(
         let frames = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
         let frame = frames[spinner_frame % frames.len()];
         all_lines.push(Line::from(vec![
-            Span::styled(format!("{frame} "), Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
-            Span::styled("запрос к модели… (Esc — прервать)", Style::default().fg(Color::DarkGray)),
+            Span::styled(
+                format!("{frame} "),
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                "запрос к модели… (Esc — прервать)",
+                Style::default().fg(Color::DarkGray),
+            ),
         ]));
         plain_out.push("запрос к модели…".to_string());
     }
@@ -2933,7 +3496,11 @@ fn draw_ui(
                 }
                 let line_len = plain_out[abs].chars().count();
                 let col_from = if abs == l0 { c0.min(line_len) } else { 0 };
-                let col_to = if abs == l1 { c1.min(line_len) } else { line_len };
+                let col_to = if abs == l1 {
+                    c1.min(line_len)
+                } else {
+                    line_len
+                };
                 let x0 = inner_x + col_from as u16;
                 let x1 = inner_x + (col_to.max(col_from) as u16).min(inner_w);
                 for x in x0..x1 {
@@ -2950,7 +3517,12 @@ fn draw_ui(
             .iter()
             .map(|(name, desc)| {
                 Line::from(vec![
-                    Span::styled(format!("/{}", name), Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)),
+                    Span::styled(
+                        format!("/{}", name),
+                        Style::default()
+                            .fg(Color::Yellow)
+                            .add_modifier(Modifier::BOLD),
+                    ),
                     Span::raw("  "),
                     Span::styled(*desc, Style::default().fg(Color::DarkGray)),
                 ])
@@ -2964,7 +3536,9 @@ fn draw_ui(
                 .title_style(Style::default().fg(Color::Yellow))
                 .title(" Команды "),
         );
-        if let Some(si) = sugg_idx { f.render_widget(suggest_widget, chunks[si]); }
+        if let Some(si) = sugg_idx {
+            f.render_widget(suggest_widget, chunks[si]);
+        }
     }
 
     let input_title = if perm_waiting {
@@ -3003,18 +3577,27 @@ fn draw_ui(
     let cursor_rel = cursor - win_start;
 
     let before: String = window[..cursor_rel.min(window.len())].iter().collect();
-    let at: String = window.get(cursor_rel).map(|c| c.to_string()).unwrap_or_default();
+    let at: String = window
+        .get(cursor_rel)
+        .map(|c| c.to_string())
+        .unwrap_or_default();
     let after: String = if cursor_rel + 1 < window.len() {
         window[cursor_rel + 1..].iter().collect()
     } else {
         String::new()
     };
 
-    let mut spans = vec![Span::styled("> ", Style::default().fg(Color::Yellow)), Span::raw(before)];
+    let mut spans = vec![
+        Span::styled("> ", Style::default().fg(Color::Yellow)),
+        Span::raw(before),
+    ];
     if at.is_empty() {
         spans.push(Span::styled(" ", Style::default().bg(Color::Gray)));
     } else {
-        spans.push(Span::styled(at, Style::default().bg(Color::Gray).fg(Color::Black)));
+        spans.push(Span::styled(
+            at,
+            Style::default().bg(Color::Gray).fg(Color::Black),
+        ));
     }
     spans.push(Span::raw(after));
 
@@ -3060,8 +3643,10 @@ mod custom_provider_argument_tests {
     #[test]
     fn custom_named_url_and_key_are_order_independent() {
         let args = vec![
-            "--key".to_string(), "nvapi-example".to_string(),
-            "--url".to_string(), "https://integrate.api.nvidia.com/v1".to_string(),
+            "--key".to_string(),
+            "nvapi-example".to_string(),
+            "--url".to_string(),
+            "https://integrate.api.nvidia.com/v1".to_string(),
         ];
         assert_eq!(
             parse_custom_connection_args(&args).unwrap(),

@@ -105,6 +105,14 @@ impl LLMProvider {
 pub struct LLMMessage {
     pub role: String,
     pub content: String,
+    /// Мультимодальные вложения: `data:image/png;base64,...` (PNG/JPEG).
+    /// Один элемент = одно изображение. Сериализуется под каждого
+    /// провайдера вручную (Ollama — чистый base64, OpenAI — image_url,
+    /// Anthropic — блок image). `serde(skip)`: base64 НИКОГДА не попадает
+    /// в session.json/чекпоинты/SQLite — история переживает перезапуск,
+    /// но без тяжёлых бинарных данных.
+    #[serde(skip)]
+    pub images: Vec<String>,
     #[serde(default)]
     pub tool_calls: Option<Vec<ToolUseBlock>>,
     /// Для role=="tool": id вызова, на который это ответ (формат OpenAI
@@ -116,20 +124,25 @@ pub struct LLMMessage {
 
 impl LLMMessage {
     pub fn user(content: String) -> Self {
-        Self { role: "user".to_string(), content, tool_calls: None, tool_call_id: None }
+        Self { role: "user".to_string(), content, images: Vec::new(), tool_calls: None, tool_call_id: None }
+    }
+
+    /// Пользовательское сообщение с изображениями (data URL).
+    pub fn user_with_images(content: String, images: Vec<String>) -> Self {
+        Self { role: "user".to_string(), content, images, tool_calls: None, tool_call_id: None }
     }
 
     pub fn assistant(content: String) -> Self {
-        Self { role: "assistant".to_string(), content, tool_calls: None, tool_call_id: None }
+        Self { role: "assistant".to_string(), content, images: Vec::new(), tool_calls: None, tool_call_id: None }
     }
 
     pub fn system(content: String) -> Self {
-        Self { role: "system".to_string(), content, tool_calls: None, tool_call_id: None }
+        Self { role: "system".to_string(), content, images: Vec::new(), tool_calls: None, tool_call_id: None }
     }
 
     /// Ответ на вызов инструмента — role:"tool" с id исходного вызова.
     pub fn tool_result(call_id: String, content: String) -> Self {
-        Self { role: "tool".to_string(), content, tool_calls: None, tool_call_id: Some(call_id) }
+        Self { role: "tool".to_string(), content, images: Vec::new(), tool_calls: None, tool_call_id: Some(call_id) }
     }
 
 
@@ -137,10 +150,23 @@ impl LLMMessage {
     /// — раньше реконструировалось с input:{} и модель видела вызовы без
     /// параметров, сбиваясь при продолжении цепочки).
     pub fn assistant_with_tools(content: String, calls: Vec<ToolUseBlock>) -> Self {
-        Self { role: "assistant".to_string(), content, tool_calls: Some(calls), tool_call_id: None }
+        Self { role: "assistant".to_string(), content, images: Vec::new(), tool_calls: Some(calls), tool_call_id: None }
     }
 
 
+}
+
+/// Разобрать data URL на `(mime, base64)`. Если строка — уже чистый
+/// base64 (или нестандартный URL), считаем её PNG.
+fn split_image_data(s: &str) -> (&str, &str) {
+    if let Some(rest) = s.strip_prefix("data:") {
+        if let Some((meta, data)) = rest.split_once(',') {
+            let mime = meta.split(';').next().unwrap_or("image/png");
+            let mime = if mime.is_empty() { "image/png" } else { mime };
+            return (mime, data);
+        }
+    }
+    ("image/png", s)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -326,7 +352,18 @@ impl OllamaClient {
                 }
                 _ => {
                     if msg.role != "system" {
-                        out.push(serde_json::json!({"role": msg.role, "content": msg.content}));
+                        // Мультимодальность Ollama: поле "images" —
+                        // МАССИВ ЧИСТОГО base64 (без data:-префикса).
+                        let mut body = serde_json::json!({"role": msg.role, "content": msg.content});
+                        if !msg.images.is_empty() {
+                            let images: Vec<&str> = msg
+                                .images
+                                .iter()
+                                .map(|s| split_image_data(s).1)
+                                .collect();
+                            body["images"] = serde_json::json!(images);
+                        }
+                        out.push(body);
                     }
                 }
             }
@@ -738,7 +775,23 @@ impl OpenAICompatibleClient {
                     }));
                 }
                 _ => {
-                    out.push(serde_json::json!({"role": msg.role, "content": msg.content}));
+                    // Мультимодальность OpenAI/OpenRouter: content — массив
+                    // частей text + image_url. data URL принимается напрямую.
+                    if msg.images.is_empty() {
+                        out.push(serde_json::json!({"role": msg.role, "content": msg.content}));
+                    } else {
+                        let mut parts: Vec<Value> = Vec::new();
+                        if !msg.content.is_empty() {
+                            parts.push(serde_json::json!({"type": "text", "text": msg.content}));
+                        }
+                        for img in &msg.images {
+                            parts.push(serde_json::json!({
+                                "type": "image_url",
+                                "image_url": {"url": img},
+                            }));
+                        }
+                        out.push(serde_json::json!({"role": msg.role, "content": parts}));
+                    }
                 }
             }
         }
@@ -1057,7 +1110,28 @@ impl AnthropicClient {
                 }
                 "user" => {
                     flush_results(&mut out, &mut acc);
-                    out.push(json!({"role": "user", "content": msg.content}));
+                    if msg.images.is_empty() {
+                        out.push(json!({"role": "user", "content": msg.content}));
+                    } else {
+                        // Anthropic не принимает data URL: image — отдельный
+                        // блок с media_type + чистым base64.
+                        let mut blocks: Vec<Value> = Vec::new();
+                        if !msg.content.is_empty() {
+                            blocks.push(json!({"type": "text", "text": msg.content}));
+                        }
+                        for img in &msg.images {
+                            let (mime, data) = split_image_data(img);
+                            blocks.push(json!({
+                                "type": "image",
+                                "source": {
+                                    "type": "base64",
+                                    "media_type": mime,
+                                    "data": data,
+                                },
+                            }));
+                        }
+                        out.push(json!({"role": "user", "content": blocks}));
+                    }
                 }
                 _ => {} // system уходит отдельным полем
             }
@@ -1259,5 +1333,75 @@ impl LLMClient for AnthropicClient {
             model: self.config.model.clone(),
             tool_use_blocks,
         })
+    }
+}
+
+#[cfg(test)]
+mod image_serialization_tests {
+    use super::*;
+
+    fn cfg() -> LLMConfig {
+        LLMConfig {
+            provider: LLMProvider::OpenAI,
+            model: "test".into(),
+            api_key: None,
+            base_url: None,
+            temperature: 0.0,
+            max_tokens: 64,
+            stream: false,
+            extra_headers: HashMap::new(),
+            extra_body: None,
+        }
+    }
+
+    fn data_url() -> String {
+        "data:image/png;base64,QUJD".to_string()
+    }
+
+    #[test]
+    fn ollama_receives_raw_base64() {
+        let msgs = vec![LLMMessage::user_with_images(
+            "что на фото?".into(),
+            vec![data_url()],
+        )];
+        let out = OllamaClient::build_ollama_messages(&msgs, None);
+        assert_eq!(out[0]["role"], "user");
+        assert_eq!(out[0]["images"][0], "QUJD");
+        assert_eq!(out[0]["content"], "что на фото?");
+    }
+
+    #[test]
+    fn openai_receives_image_url_parts() {
+        let client = OpenAICompatibleClient::new(cfg());
+        let msgs = vec![LLMMessage::user_with_images(
+            "что на фото?".into(),
+            vec![data_url()],
+        )];
+        let out = client.build_messages(&msgs, None);
+        let content = out[0]["content"].as_array().expect("content array");
+        assert_eq!(content[0]["type"], "text");
+        assert_eq!(content[1]["type"], "image_url");
+        assert_eq!(content[1]["image_url"]["url"], data_url());
+    }
+
+    #[test]
+    fn anthropic_receives_base64_image_block() {
+        let msgs = vec![LLMMessage::user_with_images(
+            "что на фото?".into(),
+            vec![data_url()],
+        )];
+        let out = AnthropicClient::build_messages(&msgs);
+        let content = out[0]["content"].as_array().expect("content array");
+        assert_eq!(content[0]["type"], "text");
+        assert_eq!(content[1]["type"], "image");
+        assert_eq!(content[1]["source"]["media_type"], "image/png");
+        assert_eq!(content[1]["source"]["data"], "QUJD");
+    }
+
+    #[test]
+    fn plain_messages_stay_strings() {
+        let client = OpenAICompatibleClient::new(cfg());
+        let out = client.build_messages(&[LLMMessage::user("привет".into())], None);
+        assert_eq!(out[0]["content"], "привет");
     }
 }

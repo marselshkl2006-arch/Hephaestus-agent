@@ -1,0 +1,10 @@
+[package]
+name = "hephaestus-voice"
+version = "0.1.0"
+edition = "2021"
+description = "Голосовые примитивы Гефеста: TTS и wake-word (без зависимости от TUI и агента)"
+license = "MIT"
+
+[dependencies]
+# Нужен только spawn_blocking для синхронных TTS-движков.
+tokio = { version = "1.0", features = ["rt"] }

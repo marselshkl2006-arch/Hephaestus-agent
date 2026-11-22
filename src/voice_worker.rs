@@ -27,12 +27,21 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 
 /// Порог RMS-энергии: ниже — тишина (подобран по живым микрофонам;
 /// регулируется, т.к. шумные комнаты разные).
-const VAD_RMS_THRESHOLD: f32 = 0.012;
+/// ИСПРАВЛЕНО (инцидент «кулеры на максимум»): 0.012 ловил шум
+/// вентиляторов/комнаты → VAD триггерил бесконечно → Whisper (small на
+/// CPU) транскрибировал шум ПОВСЕСТНО = 145% CPU и мёртвый голос.
+const VAD_RMS_THRESHOLD: f32 = 0.025;
 /// Сколько секунд тишины после речи считаем «фраза закончена».
-const VAD_SILENCE_SECS: f32 = 0.7;
+const VAD_SILENCE_SECS: f32 = 0.9;
 /// Максимальная длина одной фразы (дальше ресемпл «долины» в sleep): кольцо
 /// просто выталкивает старое.
 const PHRASE_MAX_SECS: f32 = 10.0;
+/// Минимальная накопленная «речь» (сек) до транскрибации: щелчки/шорохи
+/// короче — просто шум, Whisper их не нужен (каждая транскрибация = CPU).
+const MIN_SPEECH_SECS: f32 = 0.4;
+/// Пауза между транскрибациями (сек): не даём Whisper молотить без
+/// перерыва, если шум близко к порогу.
+const TRANSCRIBE_COOLDOWN_SECS: f32 = 2.0;
 
 /// Состояние воркера для /voice status.
 #[derive(Clone, Copy, PartialEq)]
@@ -106,6 +115,112 @@ pub async fn speak_reply(text: &str) {
     let _ = crate::tts::speak(text.to_string(), voice.to_string()).await;
 }
 
+/// RAII-guard: заглушить fd 1 (stdout) dup2-ом в /dev/null на время
+/// загрузки whisper-модели. Kalosm/candle печатает баннер «Running on
+/// CPU…» println!-ом прямо в fd 1 в момент первого build() модели
+/// (синхронно внутри async) — в alternate screen TUI это мусор
+/// поверх чата. TUI рисует в /dev/tty (см. repl.rs), поэтому fd 1
+/// можно безнаказанно заглушить. Восстановление — в Drop, даже при
+/// панике/раннем return.
+struct SilenceStdout {
+    saved: libc::c_int,
+}
+
+impl SilenceStdout {
+    fn new() -> Option<Self> {
+        // SAFETY: dup/dup2/open/close — синхронные сисколлы, гонок нет.
+        unsafe {
+            let saved = libc::dup(1);
+            if saved < 0 {
+                return None;
+            }
+            let devnull = libc::open(
+                b"/dev/null\0".as_ptr() as *const libc::c_char,
+                libc::O_WRONLY,
+            );
+            if devnull < 0 {
+                libc::close(saved);
+                return None;
+            }
+            libc::dup2(devnull, 1);
+            libc::close(devnull);
+            Some(Self { saved })
+        }
+    }
+}
+
+impl Drop for SilenceStdout {
+    fn drop(&mut self) {
+        // SAFETY: см. SilenceStdout::new.
+        unsafe {
+            libc::dup2(self.saved, 1);
+            libc::close(self.saved);
+        }
+    }
+}
+
+/// Прогнать future с заглушенным fd 1 (stdout) — на время загрузки
+/// whisper-модели. TUI не страдает: рисует в /dev/tty.
+async fn with_stdout_silenced<F>(f: F) -> F::Output
+where
+    F: std::future::Future,
+{
+    #[cfg(unix)]
+    {
+        let _guard = SilenceStdout::new();
+        f.await
+    }
+    #[cfg(not(unix))]
+    {
+        f.await
+    }
+}
+
+/// Прогреть Whisper при /voice on: строим модель ЗАРАНЕЕ (ленивая
+/// загрузка иначе происходит при первой фразе — 45 сек «молчания»,
+/// которое выглядит как «не работает»). Баннер «Running on CPU»
+/// печатается в fd 1 в момент build() — глушим его with_stdout_silenced
+/// на весь прогрев (guard живёт до конца await).
+async fn warm_up_whisper(vi: &VoiceInterface, tx: &UnboundedSender<ReplMsg>) -> bool {
+    let _ = tx.send(ReplMsg::Update(HistoryEntry::new(
+        Role::System,
+        "🎤 Загружаю модель Whisper (~45 сек, первый раз за сессию)…",
+    )));
+    let t0 = std::time::Instant::now();
+    // Транскрибируем тишину 0.1с — цель только заставить ensure_whisper
+    // построить модель (баннер уходит в /dev/null).
+    let mut buf: Vec<u8> = Vec::new();
+    {
+        let mut w = hound::WavWriter::new(
+            std::io::Cursor::new(&mut buf),
+            hound::WavSpec {
+                channels: 1,
+                sample_rate: 16000,
+                bits_per_sample: 16,
+                sample_format: hound::SampleFormat::Int,
+            },
+        )
+        .expect("hound writer");
+        for _ in 0..1600 {
+            let _ = w.write_sample(0i16);
+        }
+        let _ = w.finalize();
+    }
+    let warmed = with_stdout_silenced(vi.transcribe(&buf)).await.is_ok();
+    if warmed {
+        let _ = tx.send(ReplMsg::Update(HistoryEntry::new(
+            Role::System,
+            format!("✅ Голосовой модуль готов — можно пользоваться: говори «Гефест, <команда>» ({}с загрузка)", t0.elapsed().as_secs()),
+        )));
+    } else {
+        let _ = tx.send(ReplMsg::Update(HistoryEntry::new(
+            Role::Error,
+            "🎤 Whisper не загрузился (нет сети/кэша?) — /voice on повторит попытку.".to_string(),
+        )));
+    }
+    warmed
+}
+
 /// Запустить голосовой воркер (идемпотентно: повторный Start игнор).
 /// `agent` — для Whisper-модели (VoiceInterface), `queue` — куда класть
 /// распознанные команды.
@@ -122,13 +237,32 @@ pub async fn spawn_voice_worker(
     // Small грузится ~45с при старте — это цена первого /voice on за
     // сессию, зато качество распознавания команд заметно выше, а
     // wake_word::parse_utterance всё равно терпит опечатки (Левенштейн).
-    let vi = crate::voice_interface::create_voice_interface(agent.clone(), None, None, None, None, false);
+    let vi = Arc::new(crate::voice_interface::create_voice_interface(
+        agent.clone(),
+        None,
+        None,
+        None,
+        None,
+        false,
+    ));
     let tx_info = tx.clone();
     let _ = tx_info.send(ReplMsg::Update(HistoryEntry::new(
         Role::System,
-        "🎤 Голосовой воркер запущен: слушаю активатор «Гефест» (VAD + Whisper tiny). /voice off — выключить.",
+        "🎤 Голосовой воркер запущен: слушаю активатор «Гефест» (VAD + Whisper). /voice off — выключить.",
     )));
     set_state(VoiceWorkerState::Listening);
+
+    // ПРОГРЕВ модели: без него первая фраза ждала бы 45с (ленивая
+    // загрузка), что выглядит как «не работает». Прогрев идёт в фоне —
+    // TUI жив, статус Listening уже показан. Модель общая (внутренний
+    // Arc в VoiceInterface) — прогрев грузит её и для воркера.
+    {
+        let vi_warm = vi.clone();
+        let tx_warm = tx.clone();
+        tokio::spawn(async move {
+            warm_up_whisper(&vi_warm, &tx_warm).await;
+        });
+    }
 
     tokio::spawn(async move {
         // cpal::Stream — НЕ Send (внутри *mut ()), его нельзя держать
@@ -158,12 +292,17 @@ pub async fn spawn_voice_worker(
 
         // Кольцевой буфер PCM mono f32 (микс каналов) ~10 сек.
         let ring_cap = sample_rate * 10;
-        let ring: Arc<std::sync::Mutex<Vec<f32>>> = Arc::new(std::sync::Mutex::new(vec![0.0f32; ring_cap]));
-        let write_idx: Arc<std::sync::atomic::AtomicUsize> = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let total_written: Arc<std::sync::atomic::AtomicUsize> = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let stop_flag: Arc<std::sync::atomic::AtomicBool> = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let ring: Arc<std::sync::Mutex<Vec<f32>>> =
+            Arc::new(std::sync::Mutex::new(vec![0.0f32; ring_cap]));
+        let write_idx: Arc<std::sync::atomic::AtomicUsize> =
+            Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let total_written: Arc<std::sync::atomic::AtomicUsize> =
+            Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let stop_flag: Arc<std::sync::atomic::AtomicBool> =
+            Arc::new(std::sync::atomic::AtomicBool::new(false));
 
-        let mic_ok: Arc<std::sync::atomic::AtomicBool> = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mic_ok: Arc<std::sync::atomic::AtomicBool> =
+            Arc::new(std::sync::atomic::AtomicBool::new(false));
         let mic_err: Arc<std::sync::Mutex<Option<String>>> = Arc::new(std::sync::Mutex::new(None));
 
         {
@@ -203,7 +342,10 @@ pub async fn spawn_voice_worker(
                             for (i, s) in mono.iter().enumerate() {
                                 r[(w + i) % ring_cap] = *s;
                             }
-                            widx_cb.store((w + mono.len()) % ring_cap, std::sync::atomic::Ordering::Relaxed);
+                            widx_cb.store(
+                                (w + mono.len()) % ring_cap,
+                                std::sync::atomic::Ordering::Relaxed,
+                            );
                             tw_cb.fetch_add(mono.len(), std::sync::atomic::Ordering::Relaxed);
                         },
                         |_err| {},
@@ -230,7 +372,9 @@ pub async fn spawn_voice_worker(
                 if result.is_err() {
                     *err_cb.lock().unwrap() =
                         Some("паника в микрофонном треде (cpal/candle)".into());
-                    crate::logging_system::warning("[voice] паника в микрофонном треде — перехвачена");
+                    crate::logging_system::warning(
+                        "[voice] паника в микрофонном треде — перехвачена",
+                    );
                 }
             });
         }
@@ -248,7 +392,10 @@ pub async fn spawn_voice_worker(
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
         if !mic_live {
-            let why = mic_err.lock().unwrap().clone()
+            let why = mic_err
+                .lock()
+                .unwrap()
+                .clone()
                 .unwrap_or_else(|| "микрофон не ответил за 3 сек".into());
             let _ = tx.send(ReplMsg::Update(HistoryEntry::new(
                 Role::Error,
@@ -263,6 +410,15 @@ pub async fn spawn_voice_worker(
         let mut in_speech = false;
         let mut silence_start: Option<std::time::Instant> = None;
         let mut phrase_start: Option<std::time::Instant> = None;
+        // Накопленная речь внутри текущей фразы: в ней считаем только
+        // отрезки с rms > порога (0.1с каждые). Щелчок 0.1с не даст
+        // набрать MIN_SPEECH_SECS — в Whisper не уйдёт.
+        let mut speech_accum: f32 = 0.0;
+        // Кулдаун после транскрибации.
+        let mut last_transcribe: Option<std::time::Instant> = None;
+        // Транскрибация в фоне: цикл живёт (TUI-команды работают, /voice
+        // off не блокируется на 45с), микрофонное кольцо копится.
+        let mut transcribing: Option<std::sync::Arc<std::sync::atomic::AtomicBool>> = None;
         let check_every = Duration::from_millis(100);
 
         loop {
@@ -283,7 +439,11 @@ pub async fn spawn_voice_worker(
                         set_tts_enabled(!now);
                         let _ = tx.send(ReplMsg::Update(HistoryEntry::new(
                             Role::System,
-                            if !now { "🔊 TTS-ответы ВКЛючены." } else { "🔇 TTS-ответы ВЫКЛючены." },
+                            if !now {
+                                "🔊 TTS-ответы ВКЛючены."
+                            } else {
+                                "🔇 TTS-ответы ВЫКЛючены."
+                            },
                         )));
                     }
                     VoiceCmd::Start(_) => {} // уже жив — игнор
@@ -293,6 +453,16 @@ pub async fn spawn_voice_worker(
             tokio::time::sleep(check_every).await;
 
             // Команды, пришедшие за время сна, обработаем сверху цикла.
+            // Пока идёт фоновая транскрибация — TUI-статус «Transcribing».
+            if let Some(flag) = &transcribing {
+                if flag.load(std::sync::atomic::Ordering::Relaxed) {
+                    set_state(VoiceWorkerState::Transcribing);
+                } else {
+                    set_state(VoiceWorkerState::Listening);
+                    last_transcribe = Some(std::time::Instant::now());
+                    transcribing = None;
+                }
+            }
             let written = total_written.swap(0, std::sync::atomic::Ordering::Relaxed);
             if written == 0 {
                 continue; // микрофон молчит совсем (нет колбэков)
@@ -311,6 +481,20 @@ pub async fn spawn_voice_worker(
             };
 
             let speech_now = rms > VAD_RMS_THRESHOLD;
+            if speech_now {
+                speech_accum += 0.1; // 0.1с на каждый тик речи
+            }
+            // Фоновая транскрибация идёт — VAD не копим (фраза начнётся
+            // заново, когда освободимся), микрофон продолжает писаться.
+            if transcribing.is_some() {
+                continue;
+            }
+            // Кулдаун: недавняя транскрибация — тишину не считаем речью.
+            if let Some(t) = last_transcribe {
+                if t.elapsed().as_secs_f32() < TRANSCRIBE_COOLDOWN_SECS && speech_now {
+                    continue; // шум сразу после ответа — не триггерим
+                }
+            }
             match (in_speech, speech_now) {
                 (false, true) => {
                     // Начало речи.
@@ -369,6 +553,29 @@ fn drain_phrase(
         return None; // чистая тишина — не грузим Whisper
     }
     Some(out)
+}
+
+/// Запустить транскрибацию ФОНОМ (отдельная задача): VAD-цикл не
+/// блокируется на всё время Whisper'а — TUI-команды (/voice off) и
+/// микрофонное кольцо живут. Возвращает флаг занятости: цикл ждёт
+/// false и после — держит кулдаун.
+fn spawn_transcribe(
+    vi: &Arc<VoiceInterface>,
+    queue: &Arc<crate::request_queue::RequestQueue>,
+    tx: &UnboundedSender<ReplMsg>,
+    pcm: Vec<f32>,
+    sample_rate: usize,
+) -> Option<Arc<std::sync::atomic::AtomicBool>> {
+    let busy = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let flag = busy.clone();
+    let vi = Arc::clone(vi);
+    let queue = Arc::clone(queue);
+    let tx = tx.clone();
+    tokio::spawn(async move {
+        transcribe_and_dispatch(&vi, &queue, &tx, pcm, sample_rate).await;
+        flag.store(false, std::sync::atomic::Ordering::Relaxed);
+    });
+    Some(busy)
 }
 
 /// Фраза → WAV → rwhisper → wake_word::parse_utterance → очередь ходов.
@@ -452,7 +659,10 @@ async fn transcribe_and_dispatch(
             if queue_pos > 0 {
                 let _ = tx.send(ReplMsg::Update(HistoryEntry::new(
                     Role::System,
-                    format!("🎤 В очереди — позиция {} (ответ придёт автоматически).", queue_pos + 1),
+                    format!(
+                        "🎤 В очереди — позиция {} (ответ придёт автоматически).",
+                        queue_pos + 1
+                    ),
                 )));
             }
         }
@@ -476,7 +686,10 @@ mod tests {
     fn vad_silence_not_speech() {
         let silence = vec![0.0f32; 4410]; // 0.1с @ 44.1к
         let rms = (silence.iter().map(|s| s * s).sum::<f32>() / silence.len() as f32).sqrt();
-        assert!(rms <= VAD_RMS_THRESHOLD, "тишина {rms} не должна проходить VAD");
+        assert!(
+            rms <= VAD_RMS_THRESHOLD,
+            "тишина {rms} не должна проходить VAD"
+        );
     }
 
     /// Громкий тон — речь по VAD.
@@ -491,7 +704,9 @@ mod tests {
     #[test]
     fn drain_phrase_returns_tail() {
         let cap = 1000;
-        let data: Vec<f32> = (0..cap / 2).map(|i| 0.1 * (i as f32 / 10.0).sin()).collect();
+        let data: Vec<f32> = (0..cap / 2)
+            .map(|i| 0.1 * (i as f32 / 10.0).sin())
+            .collect();
         // Заполняем кольцо половиной, потом ещё: tail должен быть концом.
         let ring = Arc::new(std::sync::Mutex::new(vec![0.0f32; cap]));
         let widx = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -568,7 +783,13 @@ mod live_tests {
         while let Some(seg) = task.next().await {
             text.push_str(seg.text().trim());
         }
-        println!("транскрипт: '{text}' за {:?} — КОНВЕЙЕР РАБОТАЕТ", t1.elapsed());
-        assert!(t1.elapsed().as_secs() < 60, "тишина 1с не должна распознаваться дольше минуты");
+        println!(
+            "транскрипт: '{text}' за {:?} — КОНВЕЙЕР РАБОТАЕТ",
+            t1.elapsed()
+        );
+        assert!(
+            t1.elapsed().as_secs() < 60,
+            "тишина 1с не должна распознаваться дольше минуты"
+        );
     }
 }

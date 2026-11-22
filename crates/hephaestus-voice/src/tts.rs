@@ -99,15 +99,13 @@ pub fn speak_blocking(text: &str, voice: &str) -> TtsOutcome {
 fn speak_sapi(text: &str, voice: &str) -> TtsOutcome {
     use std::io::Write;
     let tmp = std::env::temp_dir().join(format!("heph_tts_{}.txt", std::process::id()));
-    let (Ok(mut f), true) = (
-        std::fs::File::create(&tmp).map(|mut f| {
-            let _ = f.write_all(text.as_bytes());
-            f
-        }),
-        true,
-    ) else {
+    let Ok(mut f) = std::fs::File::create(&tmp) else {
         return TtsOutcome::Unavailable;
     };
+    if f.write_all(text.as_bytes()).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        return TtsOutcome::Unavailable;
+    }
     drop(f);
 
     // Русский голос — если стоит; иначе SAPI выберет дефолтный.

@@ -697,14 +697,16 @@ impl McpSlot {
         self.set_conn(None);
         let conn = McpConnection::connect(&self.cfg).await?;
         let defs = conn.list_tools().await?;
-        let count = defs.len();
         let reg = self.registry.get().ok_or("реестр недоступен")?;
+        let mut count = 0usize;
         for def in &defs {
             let proxy = McpProxyTool::new(Arc::clone(self), &def, self.timeout_ms);
             let n = proxy.registry_name();
-            reg.register(n, Arc::new(proxy));
-            if let Ok(mut list) = self.names.lock() {
-                list.push(n.to_string());
+            if reg.register(n, Arc::new(proxy)) {
+                count += 1;
+                if let Ok(mut list) = self.names.lock() {
+                    list.push(n.to_string());
+                }
             }
         }
         conn.tool_count.store(count as u64, Ordering::Relaxed);
