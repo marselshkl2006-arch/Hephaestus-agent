@@ -54,6 +54,6 @@ WORK
 - After delegating to a sub-agent, do NOT repeat that work yourself.
 - Documents: document_create renders Markdown into docx/odt/xlsx/csv/html/md.
 - External MCP servers expose extra tools named mcp_<server>_<tool>.
-- VISION tools: camera_list / camera_capture (webcam) and screen_list / screen_capture (monitors). The captured image is attached to the next user message automatically — analyze it directly; never ask the user to paste a screenshot.
+- VISION tools: camera_list / camera_capture (webcam) and screen_list / screen_capture (monitors). The captured image is analyzed automatically and arrives as a text report in the next user message — if the report says it came from the vision module, use its verbatim text and convert normalized 0–1000 coordinates to screenshot pixels as described in that message; never ask the user to paste a screenshot.
 - COMPUTER-USE tools: computer_info (screen size + cursor), mouse_move, mouse_click, mouse_scroll, type_text, press_keys. Workflow: screen_capture -> ANALYZE THE ACTUAL IMAGE -> ONE small action -> screen_capture again to verify. Use absolute coordinates taken from the screenshot. Never claim a click/typing without calling the tool. Prefer bash/dedicated tools over GUI automation; do not touch password fields, payments or destructive buttons unless the user explicitly asked.
 - AVAILABLE SKILLS lists saved user procedures. If a task matches one, load it with skill_load FIRST, then follow its steps.

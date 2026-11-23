@@ -1,0 +1,42 @@
+# Vision-сайдкар Ollama на Vulkan/iGPU (пример для Radeon 780M).
+#
+# Зачем отдельный сервер на 11500, а не системная Ollama на 11434:
+#   1) системная служба работает под пользователем `ollama` со своим
+#      хранилищем /usr/share/ollama/.ollama/models и своими env;
+#   2) чтобы поменять её окружение, нужен root;
+#   3) 780M — это gfx1103, в ROCm-сборке Ollama её НЕТ, но Vulkan (RADV)
+#      работает: 100% GPU вместо CPU (157 с → 43 с на снимок 1280×800).
+#
+# Установка (без root):
+#   mkdir -p ~/.config/systemd/user
+#   cp assets/hephaestus-ollama-vision.service.example \
+#      ~/.config/systemd/user/hephaestus-ollama-vision.service
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now hephaestus-ollama-vision.service
+#
+# Затем в ~/.hephaestus/config.toml:
+#   vision_model = "qwen3-vl:4b"
+#   vision_base_url = "http://127.0.0.1:11500"
+#
+# Модель должна лежать в ПОЛЬЗОВАТЕЛЬСКОМ хранилище (~/.ollama/models):
+#   OLLAMA_HOST=127.0.0.1:11500 ollama create qwen3-vl:4b -f Modelfile
+#
+# Если нужен автозапуск без входа в сессию: loginctl enable-linger $USER
+
+[Unit]
+Description=Ollama vision sidecar for Hephaestus (Vulkan iGPU, 127.0.0.1:11500)
+After=default.target
+
+[Service]
+Type=simple
+Environment=OLLAMA_HOST=127.0.0.1:11500
+Environment=OLLAMA_VULKAN=1
+Environment=OLLAMA_IGPU_ENABLE=1
+Environment=OLLAMA_KEEP_ALIVE=10m
+Environment=OLLAMA_FLASH_ATTENTION=1
+ExecStart=/usr/local/bin/ollama serve
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target

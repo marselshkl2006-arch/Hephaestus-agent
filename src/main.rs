@@ -40,6 +40,7 @@ mod task_tools;
 // Tool — в src/extra_tools2.rs. streaming.rs/streaming_tool_calling.rs
 // подключены, но НЕ встроены в главный цикл Agent::chat() — см. описание
 // в начале самих этих файлов и в STATUS_RU.md.
+mod vision_sidecar;
 mod vector_search;
 mod repomap;
 mod model_detector;
@@ -319,6 +320,14 @@ pub struct Agent {
     /// основная модель не жжёт контекст/деньги на черновую работу
     /// (по образцу small_model opencode).
     pub small_model: Option<String>,
+    /// VISION SIDECAR (config.toml: `vision_model = "qwen3-vl:4b"`):
+    /// маленькая локальная VL-модель Ollama, которая превращает снимок
+    /// камеры/экрана в текстовый отчёт. Основная модель при этом может
+    /// быть текстовой и облачной — она получает текст, а не base64.
+    /// None — изображения уходят напрямую в основную модель.
+    pub vision_model: Option<String>,
+    /// Адрес Ollama для vision-модели (по умолчанию localhost:11434).
+    pub vision_base_url: Option<String>,
 }
 
 impl Agent {
@@ -426,6 +435,8 @@ impl Agent {
             recovery_notice,
             snapshots,
             small_model: None,
+            vision_model: None,
+            vision_base_url: None,
         }
     }
 
@@ -434,6 +445,7 @@ impl Agent {
     /// subagent::spawn через crate::build_sub_agent.
     pub fn build_sub_agent(runner: &Arc<tools::subagent::SubAgentRunner>) -> Self {
         let monitoring = Arc::new(monitoring::MonitoringSystem::new());
+        let (vision_model, vision_base_url) = runner.vision_snapshot();
         let sub_session;
         Self {
             llm: create_llm_client(runner.cfg.clone()),
@@ -481,6 +493,8 @@ impl Agent {
                 std::path::PathBuf::from("/nonexistent"),
             )),
             small_model: None,
+            vision_model,
+            vision_base_url,
         }
     }
 
@@ -1168,8 +1182,10 @@ self.monitoring.record_llm_request(self.llm_provider_name, &self.llm_model_name,
                 messages.push(assistant_tools_msg.clone());
                 self.session.append_message(&assistant_tools_msg);
                 let mut tool_msgs: Vec<LLMMessage> = Vec::new();
-                let mut image_names: Vec<String> = Vec::new();
-                let mut image_attachments: Vec<String> = Vec::new();
+                // Группы изображений: (инструмент, его текст, data URL'ы).
+                // Текст нужен vision-сайдкару, чтобы знать размеры кадра
+                // (для пересчёта нормализованных координат в пиксели).
+                let mut image_groups: Vec<(String, String, Vec<String>)> = Vec::new();
                 for (id, name, result) in &tool_results {
                     let text = if result.success {
                         format!("[{}] {}", name, result.output)
@@ -1184,8 +1200,11 @@ self.monitoring.record_llm_request(self.llm_provider_name, &self.llm_model_name,
                         )
                     };
                     if !result.images.is_empty() {
-                        image_names.push(name.clone());
-                        image_attachments.extend(result.images.iter().cloned());
+                        image_groups.push((
+                            name.clone(),
+                            result.output.clone(),
+                            result.images.clone(),
+                        ));
                     }
                     let m = LLMMessage::tool_result(id.clone(), text);
                     messages.push(m.clone());
@@ -1196,24 +1215,98 @@ self.monitoring.record_llm_request(self.llm_provider_name, &self.llm_model_name,
                     self.session.append_message(m);
                 }
 
-                // МУЛЬТИМОДАЛЬНЫЕ РЕЗУЛЬТАТЫ (камера/экран): изображения
-                // нельзя класть в role:"tool" — OpenAI-диалект ждёт
-                // картинки в user-сообщении. Поэтому после всех
-                // tool-результатов добавляем отдельный user-turn с
-                // вложениями; модель видит и текст «снимок сделан», и кадр.
-                if !image_attachments.is_empty() {
-                    let count = image_attachments.len();
-                    let text = format!(
-                        "[вложения] Инструменты ({}) вернули {} изображени(й). \
-                         Они приложены к этому сообщению — рассмотри их и продолжи задачу.",
-                        image_names.join(", "),
-                        count
-                    );
-                    let image_msg = LLMMessage::user_with_images(text, image_attachments);
-                    let mut messages = self.messages.lock().await;
-                    messages.push(image_msg.clone());
-                    drop(messages);
-                    self.session.append_message(&image_msg);
+                // МУЛЬТИМОДАЛЬНЫЕ РЕЗУЛЬТАТЫ (камера/экран).
+                //
+                // Режим A (vision_model задана): снимки уходят в локальную
+                // VL-модель, основная модель получает её текстовый отчёт.
+                // Это единственный способ держать «умную» текстовую и
+                // мультимодальную модели одновременно в 16 ГБ UMA, плюс
+                // base64 не раздувает контекст основной модели.
+                //
+                // Режим B (vision_model не задана): старое поведение —
+                // изображения отдельным user-сообщением напрямую в
+                // основную модель (она должна быть мультимодальной).
+                // В role:"tool" картинки класть нельзя: OpenAI-диалект
+                // ждёт их только в user-сообщении.
+                let total_images: usize = image_groups.iter().map(|g| g.2.len()).sum();
+                if total_images > 0 {
+                    if let Some(vm) = self.vision_model.clone() {
+                        let cfg = vision_sidecar::VisionConfig::new(
+                            vm.clone(),
+                            self.vision_base_url.as_deref(),
+                        );
+                        // Собираем плоский список: один элемент = один кадр.
+                        let owned: Vec<(String, String, String)> = image_groups
+                            .iter()
+                            .flat_map(|(tool, output, urls)| {
+                                urls.iter().map(move |u| {
+                                    (tool.clone(), output.clone(), u.clone())
+                                })
+                            })
+                            .collect();
+                        let captured: Vec<vision_sidecar::Captured<'_>> = owned
+                            .iter()
+                            .map(|(tool, output, url)| vision_sidecar::Captured {
+                                tool,
+                                output,
+                                data_url: url,
+                            })
+                            .collect();
+                        let started = Instant::now();
+                        let result =
+                            vision_sidecar::describe(&cfg, &captured, Some(user_input)).await;
+                        vision_sidecar::log_result(&vm, captured.len(), started.elapsed(), &result);
+                        let text = match result {
+                            Ok(report) => format!(
+                                "[зрение: {}] Инструменты ({}) вернули {} изображени(й). \
+                                 Отчёт зрительного модуля. Координаты элементов нормализованы \
+                                 0–1000: пиксели для mouse_move/mouse_click = \
+                                 round(x/1000*ширина), round(y/1000*высота), размеры кадра — в отчёте.\n\n{}",
+                                vm,
+                                image_groups
+                                    .iter()
+                                    .map(|g| g.0.clone())
+                                    .collect::<Vec<_>>()
+                                    .join(", "),
+                                total_images,
+                                report
+                            ),
+                            Err(e) => format!(
+                                "[зрение: {}] Не удалось получить отчёт по снимку: {}. \
+                                 Кадр не передан основной модели (она может быть текстовой). \
+                                 Если нужен визуальный ответ — повтори захват; если ошибка \
+                                 повторяется, проверь, что Ollama запущена и модель загружена.",
+                                vm, e
+                            ),
+                        };
+                        let image_msg = LLMMessage::user(text);
+                        let mut messages = self.messages.lock().await;
+                        messages.push(image_msg.clone());
+                        drop(messages);
+                        self.session.append_message(&image_msg);
+                    } else {
+                        let image_names: Vec<String> =
+                            image_groups.iter().map(|g| g.0.clone()).collect();
+                        let image_attachments: Vec<String> = image_groups
+                            .iter()
+                            .flat_map(|g| g.2.iter().cloned())
+                            .collect();
+                        let text = format!(
+                            "[вложения] Инструменты ({}) вернули {} изображени(й). \
+                             Они приложены к этому сообщению — рассмотри их и продолжи задачу.",
+                            {
+                                let mut names = image_names.clone();
+                                names.dedup();
+                                names.join(", ")
+                            },
+                            image_attachments.len()
+                        );
+                        let image_msg = LLMMessage::user_with_images(text, image_attachments);
+                        let mut messages = self.messages.lock().await;
+                        messages.push(image_msg.clone());
+                        drop(messages);
+                        self.session.append_message(&image_msg);
+                    }
                 }
             } else {
                 // ИТЕРАЦИОННОЕ НАПОМИНАНИЕ (как system-reminder в CC): если
@@ -1685,6 +1778,18 @@ async fn main() {
     // (сводка контекста, подсказки) идут через дешёвую модель, основная
     // экономит контекст.
     agent.small_model = agent_config.small_model.clone();
+    // VISION SIDECAR: локальная VL-модель для камеры/экрана. Если задана,
+    // снимки идут в неё, а основная модель получает текстовый отчёт —
+    // так «умная» текстовая модель и маленькая VL уживаются в 16 ГБ UMA.
+    agent.vision_model = agent_config.vision_model.clone();
+    agent.vision_base_url = agent_config.vision_base_url.clone();
+    // Суб-агенты используют тот же реестр инструментов, поэтому камера и
+    // экран у них тоже должны идти через VL-модель, а не base64 в
+    // текстовую основную модель.
+    agent.subagents.set_vision(
+        agent_config.vision_model.clone(),
+        agent_config.vision_base_url.clone(),
+    );
 
     // WATCHDOG (watchdog.rs): std::thread-наблюдатель за живостью
     // рантайма. 15 минут тишины от ВСЕХ тикеров (TUI-отрисовка, Telegram

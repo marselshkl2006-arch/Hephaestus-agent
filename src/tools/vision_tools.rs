@@ -140,7 +140,7 @@ impl Tool for CameraCaptureTool {
             Ok(Ok(img)) => {
                 let mut result = ToolResult::success(format!(
                     "Снимок с камеры #{index}: {}×{}, PNG {} КБ. \
-                     Изображение приложено к следующему сообщению — опиши, что на нём видно.",
+                     Изображение передаётся вместе с результатом инструмента.",
                     img.width,
                     img.height,
                     img.size_kb()
@@ -277,7 +277,7 @@ impl Tool for ScreenCaptureTool {
             Ok(Ok(img)) => {
                 let mut result = ToolResult::success(format!(
                     "Снимок экрана ({target}): {}×{}, PNG {} КБ. \
-                     Изображение приложено к следующему сообщению — опиши, что на нём видно. \
+                     Изображение передаётся вместе с результатом инструмента. \
                      Координаты на этом изображении можно передавать в mouse_move/mouse_click напрямую.",
                     img.width,
                     img.height,

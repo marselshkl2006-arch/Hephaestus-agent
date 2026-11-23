@@ -70,6 +70,21 @@ pub struct AgentConfig {
     /// на полезную работу. None — использовать основную модель.
     #[serde(default)]
     pub small_model: Option<String>,
+    /// VISION MODEL («сайдкар»): локальная мультимодальная модель Ollama
+    /// (`vision_model = "qwen3-vl:4b"`). Если задана, снимок камеры или
+    /// экрана сначала превращается ею в компактный ТЕКСТОВЫЙ отчёт, и
+    /// основная модель получает текст, а не base64. Это позволяет держать
+    /// одновременно «умную» текстовую модель и маленькую VL: 16 ГБ UMA
+    /// хватает на 4B VL рядом с облачной основной, а контекст не
+    /// раздувается картинками. None — старое поведение: изображение уходит
+    /// напрямую в основную модель (она должна быть мультимодальной).
+    #[serde(default)]
+    pub vision_model: Option<String>,
+    /// Адрес Ollama для vision-модели (по умолчанию http://localhost:11434).
+    /// Отдельный от основного провайдера: основная модель может быть
+    /// облачной, а VL — локальной.
+    #[serde(default)]
+    pub vision_base_url: Option<String>,
     /// PERMISSIONS-AS-DATA: декларативные правила разрешений, решают без
     /// вопроса человеку. Порядок = приоритет, последнее совпадение выигрывает:
     ///
@@ -143,6 +158,8 @@ impl Default for AgentConfig {
             profiles: HashMap::new(),
             work_dir: None,
             small_model: None,
+            vision_model: None,
+            vision_base_url: None,
             permissions: Default::default(),
             databases: HashMap::new(),
         }
