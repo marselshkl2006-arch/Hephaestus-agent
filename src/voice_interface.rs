@@ -18,6 +18,7 @@ use rwhisper::{Whisper, WhisperBuilder, WhisperSource, WhisperLanguage};
 use crate::Agent;
 
 /// Конфигурация голосового интерфейса
+#[allow(dead_code)] // sample_rate/channels — конфиг для будущей смены устройства
 #[derive(Clone)]
 pub struct VoiceConfig {
     /// Язык распознавания (например "ru", "en"). Пусто/"auto" — автоопределение.
@@ -45,7 +46,7 @@ impl Default for VoiceConfig {
             // выбирается для любого языка кроме "en") — она сама
             // определяет русскую или английскую речь по звучанию,
             // не нужно переключать заранее.
-            whisper_language: "auto".to_string(),
+            whisper_language: "ru".to_string(),
             whisper_model: "small".to_string(),
             sample_rate: 16000,
             channels: 1,
@@ -130,10 +131,14 @@ impl VoiceInterface {
         if !self.config.whisper_language.is_empty()
             && !self.config.whisper_language.eq_ignore_ascii_case("auto")
         {
-            if let Ok(lang) = self.config.whisper_language.parse::<WhisperLanguage>() {
-                builder = builder.with_language(Some(lang));
+            let lang = match self.config.whisper_language.to_ascii_lowercase().as_str() {
+                "ru" | "russian" => Some(WhisperLanguage::Russian),
+                "en" | "english" => Some(WhisperLanguage::English),
+                other => other.parse::<WhisperLanguage>().ok(),
+            };
+            if let Some(l) = lang {
+                builder = builder.with_language(Some(l));
             }
-            // Неизвестный код языка — просто оставляем автоопределение
         }
 
         let model = builder

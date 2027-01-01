@@ -18,13 +18,7 @@ use std::process::Command;
 
 /// Каталог теневых репозиториев: ~/.hephaestus/snapshots/
 pub fn snapshots_dir() -> PathBuf {
-    if let Ok(custom) = std::env::var("HEPHAESTUS_HOME") {
-        return PathBuf::from(custom).join("snapshots");
-    }
-    dirs::home_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join(".hephaestus")
-        .join("snapshots")
+    crate::bootstrap::hephaestus_temp_dir().join("snapshots")
 }
 
 /// Каталог теневого репо для данной рабочей директории (детерминированный

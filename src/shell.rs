@@ -21,14 +21,6 @@ pub enum ShellKind {
 }
 
 impl ShellKind {
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            ShellKind::Bash => "bash",
-            ShellKind::PowerShell => "powershell",
-            ShellKind::Cmd => "cmd",
-        }
-    }
-
     /// Детект оболочки ОДИН РАЗ за процесс (дорогое существование-поиск).
     pub fn detect() -> ShellKind {
         use std::sync::OnceLock;
@@ -114,6 +106,7 @@ pub async fn run_captured(
 
 /// Экранирование ОДНОГО аргумента для командной строки данной оболочки
 /// (используется инструментами, собирающими команды из кусочков).
+#[allow(dead_code)] // блок B (docs/DEBT.md): используется тестами
 pub fn quote_arg(kind: ShellKind, arg: &str) -> String {
     match kind {
         // bash: одинарные кавычки, ' внутри → '\''.

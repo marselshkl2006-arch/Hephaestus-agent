@@ -24,6 +24,7 @@ use super::{Tool, ToolResult};
 #[derive(Debug, Clone)]
 struct DocEntry {
     kind: &'static str, // "fn" | "class"
+    #[allow(dead_code)] // блок B: читается тестами извлечения
     name: String,
     signature: String,
     doc: String,

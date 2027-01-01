@@ -3,17 +3,6 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-/// Тип кэша
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub enum CacheType {
-    /// Оперативная память (LRU)
-    Memory,
-    /// Дисковое хранилище
-    Disk,
-    /// Гибридный (сначала память, потом диск)
-    Hybrid,
-}
-
 /// Политика вытеснения
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub enum EvictionPolicy {
@@ -77,21 +66,17 @@ impl CacheEntry {
 /// Конфигурация кэша
 #[derive(Debug, Clone)]
 pub struct CacheConfig {
-    pub cache_type: CacheType,
     pub max_size: usize,
     pub eviction_policy: EvictionPolicy,
     pub default_ttl_secs: Option<u64>,
-    pub disk_path: Option<String>,
 }
 
 impl Default for CacheConfig {
     fn default() -> Self {
         Self {
-            cache_type: CacheType::Memory,
             max_size: 1000,
             eviction_policy: EvictionPolicy::LRU,
             default_ttl_secs: Some(3600), // 1 час
-            disk_path: None,
         }
     }
 }
@@ -112,6 +97,9 @@ impl Cache {
         }
     }
 
+    // Блок B (docs/DEBT.md): используется только тестами, оставлен как
+    // дешёвое покрытие. В рантайме `cache_*`-инструменты зовут get/set.
+    #[allow(dead_code)]
     pub fn with_defaults() -> Self {
         Self::new(CacheConfig::default())
     }
@@ -133,6 +121,7 @@ impl Cache {
     }
 
     /// Получить значение с типом
+    #[allow(dead_code)] // блок B: только тесты
     pub fn get_typed<T: for<'de> Deserialize<'de>>(&mut self, key: &str) -> Option<T> {
         if let Some(value) = self.get(key) {
             serde_json::from_value(value).ok()
@@ -163,6 +152,7 @@ impl Cache {
     }
 
     /// Положить значение с типом
+    #[allow(dead_code)] // блок B: только тесты
     pub fn set_typed<T: Serialize + ?Sized>(&mut self, key: &str, value: &T, ttl_secs: Option<u64>) -> Result<(), serde_json::Error> {
         let json_value = serde_json::to_value(value)?;
         self.set(key, json_value, ttl_secs);
@@ -219,6 +209,7 @@ impl Cache {
     }
 
     /// Проверить существование ключа
+    #[allow(dead_code)] // блок B: только тесты
     pub fn contains(&mut self, key: &str) -> bool {
         if let Some(entry) = self.memory_store.get(key) {
             if entry.is_expired() {
@@ -261,39 +252,6 @@ impl Cache {
             max_size: self.config.max_size,
         }
     }
-
-    /// Применить TTL ко всем элементам
-    pub fn apply_ttl(&mut self) {
-        let expired: Vec<String> = self.memory_store
-            .iter()
-            .filter(|(_, entry)| entry.is_expired())
-            .map(|(key, _)| key.clone())
-            .collect();
-
-        for key in expired {
-            self.memory_store.remove(&key);
-            self.access_order.retain(|k| k != &key);
-        }
-    }
-
-    /// Обновить TTL для ключа
-    pub fn update_ttl(&mut self, key: &str, ttl_secs: u64) -> bool {
-        if let Some(entry) = self.memory_store.get_mut(key) {
-            let now = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs();
-            entry.expires_at = Some(now + ttl_secs);
-            true
-        } else {
-            false
-        }
-    }
-
-    /// Получить все ключи
-    pub fn keys(&self) -> Vec<String> {
-        self.memory_store.keys().cloned().collect()
-    }
 }
 
 /// Статистика кэша
@@ -315,94 +273,6 @@ impl CacheStats {
         output.push_str(&format!("   Максимум: {}\n", self.max_size));
         output
     }
-}
-
-/// Кэш с поддержкой нескольких типов значений
-pub struct TypedCache {
-    inner: Cache,
-}
-
-impl TypedCache {
-    pub fn new(config: CacheConfig) -> Self {
-        Self {
-            inner: Cache::new(config),
-        }
-    }
-
-    pub fn get_string(&mut self, key: &str) -> Option<String> {
-        self.inner.get_typed(key)
-    }
-
-    pub fn get_i64(&mut self, key: &str) -> Option<i64> {
-        self.inner.get_typed(key)
-    }
-
-    pub fn get_f64(&mut self, key: &str) -> Option<f64> {
-        self.inner.get_typed(key)
-    }
-
-    pub fn get_bool(&mut self, key: &str) -> Option<bool> {
-        self.inner.get_typed(key)
-    }
-
-    pub fn get_vec<T: for<'de> Deserialize<'de>>(&mut self, key: &str) -> Option<Vec<T>> {
-        self.inner.get_typed(key)
-    }
-
-    pub fn get_map<K: for<'de> Deserialize<'de> + std::cmp::Eq + std::hash::Hash, V: for<'de> Deserialize<'de>>(
-        &mut self,
-        key: &str,
-    ) -> Option<HashMap<K, V>> {
-        self.inner.get_typed(key)
-    }
-
-    pub fn set_string(&mut self, key: &str, value: &str, ttl_secs: Option<u64>) -> Result<(), serde_json::Error> {
-        self.inner.set_typed(key, &value.to_string(), ttl_secs)
-    }
-
-    pub fn set_i64(&mut self, key: &str, value: i64, ttl_secs: Option<u64>) -> Result<(), serde_json::Error> {
-        self.inner.set_typed(key, &value, ttl_secs)
-    }
-
-    pub fn set_f64(&mut self, key: &str, value: f64, ttl_secs: Option<u64>) -> Result<(), serde_json::Error> {
-        self.inner.set_typed(key, &value, ttl_secs)
-    }
-
-    pub fn set_bool(&mut self, key: &str, value: bool, ttl_secs: Option<u64>) -> Result<(), serde_json::Error> {
-        self.inner.set_typed(key, &value, ttl_secs)
-    }
-
-    pub fn set_vec<T: Serialize>(
-        &mut self,
-        key: &str,
-        value: &[T],
-        ttl_secs: Option<u64>,
-    ) -> Result<(), serde_json::Error> {
-        self.inner.set_typed(key, value, ttl_secs)
-    }
-
-    pub fn set_map<K: Serialize, V: Serialize>(
-        &mut self,
-        key: &str,
-        value: &HashMap<K, V>,
-        ttl_secs: Option<u64>,
-    ) -> Result<(), serde_json::Error> {
-        self.inner.set_typed(key, value, ttl_secs)
-    }
-
-    pub fn inner(&mut self) -> &mut Cache {
-        &mut self.inner
-    }
-}
-
-/// Создать кэш с настройками по умолчанию
-pub fn create_cache(max_size: usize, ttl_secs: Option<u64>) -> Cache {
-    let config = CacheConfig {
-        max_size,
-        default_ttl_secs: ttl_secs,
-        ..Default::default()
-    };
-    Cache::new(config)
 }
 
 #[cfg(test)]

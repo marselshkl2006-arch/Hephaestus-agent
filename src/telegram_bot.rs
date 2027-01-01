@@ -524,7 +524,7 @@ pub async fn run_from_env(agent: Agent) {
     // Штатный выход (--telegram): иначе следующий запуск считает крашем
     // и продолжит «аварийную» сессию.
     let clean = {
-        let mut a = agent.lock().await;
+        let a = agent.lock().await;
         let sid = a.session_id();
         crate::mark_clean_shutdown(&a.state, sid);
         true

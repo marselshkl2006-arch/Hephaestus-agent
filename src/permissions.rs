@@ -303,6 +303,16 @@ impl PermissionManager {
             return Outcome::Granted;
         }
 
+        // `--yes`/`-y` (confirmation::set_auto_confirm) — глобальный
+        // автоподтверждение на весь процесс. Раньше флаг читали только
+        // bash_tool/file_tools, а этот шлюз продолжал спрашивать stdin —
+        // из-за чего неинтерактивный прогон с `--yes` зависал/получал
+        // отказ на screen_capture. Здесь флаг закрывает и остальные
+        // инструменты (камера, экран, компьютер, MCP).
+        if crate::confirmation::is_auto_confirm() {
+            return Outcome::Granted;
+        }
+
         match self.mode() {
             PermissionMode::Terminal => self.request_terminal(tool, summary, reason, always_key),
             PermissionMode::Queue => {

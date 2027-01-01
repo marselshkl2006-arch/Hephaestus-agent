@@ -85,3 +85,18 @@ Agent::chat() ←──┤── микрофон-воркер: VAD → Whisper-
    удалённый репозиторий, старый удалить. Выбор за пользователем после
    отработки сценария.
 3. Вернуться к переработке интерфейса/голоса (этот план).
+
+## Обновление 2026-11-22: голос вынесен в крейт
+
+`tts.rs` и `wake_word.rs` переехали в `crates/hephaestus-voice`
+(Cargo workspace). В корневом `main.rs`:
+
+```rust
+pub use hephaestus_voice::{tts, wake_word};
+```
+
+Пути `crate::tts` / `crate::wake_word` не изменились, поэтому
+`voice_worker.rs` и `repl.rs` правок не потребовали. Оркестрация
+(VAD, rwhisper, очередь ходов, TUI) осталась в корневом пакете:
+она зависит от `Agent` и интерфейса. Подробности архитектуры —
+`docs/PLAN-workspace-vision.md`.

@@ -6,13 +6,11 @@
 //! человеку в логе) это не говорит, стоит ли повторить попытку, подождать,
 //! или это вообще бессмысленно повторять (например 404 vs таймаут сети).
 //! `classify()` даёт грубую, но полезную категорию по тексту ошибки —
-//! без парсинга кодов возврата каждой отдельной программы — и
-//! `is_retryable()`/`with_retry()` дают готовый метод "попробовать ещё раз
-//! с задержкой", который инструменты могут подключить по желанию, не
-//! переписывая свою логику с нуля.
+//! без парсинга кодов возврата каждой отдельной программы.
+//! (`with_retry()` удалён как неиспользуемый: инструменты повторяют
+//! операции сами, где это нужно.)
 
 use std::fmt;
-use std::time::Duration;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ErrorCategory {
@@ -129,7 +127,26 @@ pub fn classify(message: &str) -> ErrorCategory {
 
     let has_any = |needles: &[&str]| needles.iter().any(|n| m.contains(n));
 
-    if has_any(&["econnrefused", "connection refused", "dns", "network is unreachable", "could not resolve", "no route to host"]) {
+    if has_any(&[
+        "econnrefused",
+        "connection refused",
+        "dns",
+        "network is unreachable",
+        "could not resolve",
+        "no route to host",
+        // Обрывы переиспользуемого keep-alive-соединения (ТСПУ/сеть):
+        // лечится повтором на свежем сокете, а не фатальной ошибкой.
+        "connection reset",
+        "connection closed",
+        "connection aborted",
+        "reset by peer",
+        "broken pipe",
+        "os error 10054",
+        "os error 104",
+        "unexpected eof",
+        "incomplete message",
+        "error sending request",
+    ]) {
         ErrorCategory::Network
     } else if has_any(&["timed out", "timeout", "429", "too many requests", "503", "service unavailable"]) {
         ErrorCategory::Timeout
@@ -190,36 +207,6 @@ pub fn friendly_message(raw_error: &str) -> String {
     format!("{title}\n{one_line}{hint}")
 }
 
-/// Повторяет асинхронную операцию до `max_attempts` раз с экспоненциальной
-/// задержкой (200ms, 400ms, 800ms, ...), но только если классификатор
-/// считает ошибку retryable — иначе возвращает первую же ошибку без
-/// лишних попыток (нет смысла повторять "404" три раза).
-///
-/// ```ignore
-/// let body = with_retry(3, || http_tool.get(url)).await?;
-/// ```
-pub async fn with_retry<F, Fut, T>(max_attempts: u32, mut op: F) -> Result<T, String>
-where
-    F: FnMut() -> Fut,
-    Fut: std::future::Future<Output = Result<T, String>>,
-{
-    let mut attempt = 0;
-    loop {
-        attempt += 1;
-        match op().await {
-            Ok(v) => return Ok(v),
-            Err(e) => {
-                let category = classify(&e);
-                if attempt >= max_attempts || !category.is_retryable() {
-                    return Err(friendly_message(&e));
-                }
-                let delay = Duration::from_millis(200 * 2u64.pow(attempt - 1));
-                tokio::time::sleep(delay).await;
-            }
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -246,6 +233,15 @@ mod tests {
         );
         assert_eq!(classify_llm("prompt is too long: 34000 tokens > 8192"), ErrorCategory::ContextOverflow);
         assert_eq!(classify_llm("Connection refused"), ErrorCategory::Network);
+        // Обрывы keep-alive на пути до Cloudflare Worker — повторяемые сетевые.
+        assert_eq!(
+            classify_llm("HTTP error: error sending request for url (https://x.workers.dev/v1): connection closed before message completed"),
+            ErrorCategory::Network
+        );
+        assert_eq!(
+            classify_llm("HTTP error: connection reset by peer (os error 10054)"),
+            ErrorCategory::Network
+        );
     }
 
     #[test]

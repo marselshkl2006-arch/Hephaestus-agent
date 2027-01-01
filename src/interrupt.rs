@@ -19,11 +19,6 @@ pub fn interrupt() {
     INTERRUPT_EPOCH.fetch_add(1, Ordering::SeqCst);
 }
 
-/// Текущая эпоха — для tokio::select! вокруг блокирующих await.
-pub fn current_epoch() -> u64 {
-    INTERRUPT_EPOCH.load(Ordering::SeqCst)
-}
-
 /// Ждать прерывания хода: резолвится, как только эпоха уедет от `epoch`.
 /// Живой инцидент (TUI + nvidia): стрим для custom-провайдеров выключен,
 /// эссе шло ОДНИМ блокирующим HTTP-вызовом — Esc не мог ничего прервать,

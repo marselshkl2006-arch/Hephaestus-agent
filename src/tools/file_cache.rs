@@ -26,19 +26,6 @@ impl FileCache {
         }
     }
 
-    /// Вернуть кэшированное содержимое, если файл не менялся с момента кэширования.
-    pub fn get_if_fresh(&self, path: &Path) -> Option<String> {
-        let key = path.to_string_lossy().to_string();
-        let entry = self.inner.get(&key)?;
-        let current_mtime = std::fs::metadata(path).ok()?.modified().ok()?;
-        if current_mtime == entry.mtime {
-            Some(entry.content.clone())
-        } else {
-            self.inner.invalidate(&key);
-            None
-        }
-    }
-
     /// Сырой peek БЕЗ проверки свежести: (mtime на момент кэширования,
     /// content). Нужен edit-инструменту для детекта устаревания — САМО
     /// расхождение mtime и есть сигнал «файл изменился после file_read».
@@ -55,15 +42,6 @@ impl FileCache {
                 self.inner.insert(key, Entry { mtime, content });
             }
         }
-    }
-
-    pub fn invalidate(&self, path: &Path) {
-        let key = path.to_string_lossy().to_string();
-        self.inner.invalidate(&key);
-    }
-
-    pub fn stats(&self) -> String {
-        format!("entries≈{}", self.inner.entry_count())
     }
 }
 

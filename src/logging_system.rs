@@ -22,6 +22,7 @@ fn console_echo_enabled() -> bool {
 }
 
 /// Уровень логирования
+#[allow(dead_code)] // Critical: уровень есть, но log::critical пока не вызывается
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum LogLevel {
     Debug = 0,
@@ -45,6 +46,7 @@ impl std::fmt::Display for LogLevel {
 }
 
 /// Конфигурация логгера
+#[allow(dead_code)] // max_file_size/backup_count нужны ротации (см. DEBT.md)
 #[derive(Debug, Clone)]
 pub struct LoggerConfig {
     pub log_dir: PathBuf,
@@ -209,6 +211,7 @@ impl Logger {
         self.log(LogLevel::Error, message, &all_kwargs);
     }
 
+    #[allow(dead_code)] // уровень Critical: API есть, вызовов пока нет
     pub fn critical(&self, message: &str, error: Option<&str>, kwargs: Option<HashMap<String, Value>>) {
         let mut all_kwargs = kwargs.unwrap_or_default();
         if let Some(err) = error {
@@ -281,6 +284,7 @@ impl Logger {
     }
 
     /// Логировать событие сессии
+    #[allow(dead_code)] // публичный API логгера, пока без вызовов
     pub fn log_session_event(&self, event: &str, session_id: Option<&str>) {
         let mut kwargs = HashMap::new();
         if let Some(id) = session_id {
@@ -298,6 +302,11 @@ impl Logger {
     }
 
     /// Ротация логов (проверка размера)
+    ///
+    /// Пока не вызывается из `log()`: ротация переименовывает файл, а
+    /// `file_handle` остаётся открытым на старый inode. Включать только
+    /// вместе с закрытием/переоткрытием хэндлов (см. docs/DEBT.md).
+    #[allow(dead_code)]
     pub fn rotate_logs(&self) -> Result<(), String> {
         self.rotate_file(&self.config.log_dir.join("hephaestus.log"))?;
         self.rotate_file(&self.config.log_dir.join("errors.log"))?;
@@ -346,6 +355,7 @@ pub fn debug(message: &str) {
     get_logger().debug(message, None);
 }
 
+#[allow(dead_code)] // публичный API логгера, пока без вызовов
 pub fn debug_with(message: &str, kwargs: HashMap<String, Value>) {
     get_logger().debug(message, Some(kwargs));
 }
@@ -362,6 +372,7 @@ pub fn warning(message: &str) {
     get_logger().warning(message, None);
 }
 
+#[allow(dead_code)] // публичный API логгера, пока без вызовов
 pub fn warning_with(message: &str, kwargs: HashMap<String, Value>) {
     get_logger().warning(message, Some(kwargs));
 }
@@ -374,10 +385,12 @@ pub fn error_with(message: &str, error: &str) {
     get_logger().error(message, Some(error), None);
 }
 
+#[allow(dead_code)] // публичный API логгера, пока без вызовов
 pub fn critical(message: &str) {
     get_logger().critical(message, None, None);
 }
 
+#[allow(dead_code)] // публичный API логгера, пока без вызовов
 pub fn critical_with(message: &str, error: &str) {
     get_logger().critical(message, Some(error), None);
 }

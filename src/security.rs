@@ -4,7 +4,6 @@ use regex::Regex;
 pub enum ActionRisk {
     Safe,
     Low,
-    Medium,
     High,
     Critical,
 }
@@ -34,30 +33,15 @@ impl SecurityCheck {
 }
 
 pub struct SecurityValidator {
-    system_paths: Vec<String>,
     destructive_patterns: Vec<Regex>,
     dangerous_patterns: Vec<Regex>,
     hard_block_patterns: Vec<(Regex, String)>,
     safe_commands: Vec<String>,
-    sensitive_patterns: Vec<Regex>,
 }
 
 impl SecurityValidator {
     pub fn new() -> Self {
         let windows = cfg!(windows);
-        let system_paths: Vec<String> = if windows {
-            vec![
-                "c:\\windows\\".to_string(), "c:\\program files\\".to_string(),
-                "c:\\program files (x86)\\".to_string(), "c:\\boot\\".to_string(),
-            ]
-        } else {
-            vec![
-                "/etc/".to_string(), "/sys/".to_string(), "/proc/".to_string(),
-                "/dev/".to_string(), "/boot/".to_string(), "/bin/".to_string(),
-                "/sbin/".to_string(), "/usr/bin/".to_string(), "/usr/sbin/".to_string(),
-            ]
-        };
-
         // Деструктивные паттерны: POSIX и Windows наборы объединены —
         // валидатор один, а команды могут прийти в любой оболочке
         // (WSL-пути, вызов rm из git-bash и т.п.).
@@ -143,22 +127,11 @@ impl SecurityValidator {
             ].into_iter().map(String::from).collect()
         };
 
-        let sensitive_patterns: Vec<Regex> = vec![
-            r"/\.ssh/", r"/\.aws/", r"/\.env$",
-            r"password", r"secret", r"token", r"credentials",
-            r"id_rsa", r"id_ed25519",
-            // WINDOWS-пути секретов.
-            r"(?i)\\.ssh\\", r"(?i)\\.aws\\", r"(?i)\\.env$",
-        ].into_iter().map(|p| Regex::new(p).unwrap()).collect();
-
-        let _ = windows;
         Self {
-            system_paths,
             destructive_patterns,
             dangerous_patterns,
             hard_block_patterns,
             safe_commands,
-            sensitive_patterns,
         }
     }
 
@@ -212,50 +185,6 @@ impl SecurityValidator {
         }
 
         SecurityCheck::allowed(ActionRisk::Low)
-    }
-
-    pub fn check_file_path(&self, file_path: &str, action: &str) -> SecurityCheck {
-        for sys_path in &self.system_paths {
-            if file_path.starts_with(sys_path) {
-                return SecurityCheck::allowed(ActionRisk::High)
-                    .with_warning(&format!("⚠️ СИСТЕМНЫЙ ПУТЬ: {}", sys_path))
-                    .with_reason("Изменение системных файлов может сломать систему");
-            }
-        }
-
-        for pattern in &self.sensitive_patterns {
-            if pattern.is_match(file_path) {
-                return SecurityCheck::allowed(ActionRisk::High)
-                    .with_warning("⚠️ ЧУВСТВИТЕЛЬНЫЙ ФАЙЛ!")
-                    .with_reason(&format!("Файл может содержать секреты: {}", file_path));
-            }
-        }
-
-        let risk = match action {
-            "read" => ActionRisk::Safe,
-            "write" => ActionRisk::Low,
-            "delete" => ActionRisk::Medium,
-            _ => ActionRisk::Low,
-        };
-
-        SecurityCheck::allowed(risk)
-    }
-
-    pub fn check_file_write(&self, file_path: &str, _content: &str) -> SecurityCheck {
-        self.check_file_path(file_path, "write")
-    }
-
-    pub fn check_file_read(&self, file_path: &str) -> SecurityCheck {
-        self.check_file_path(file_path, "read")
-    }
-
-    pub fn check_file_delete(&self, file_path: &str) -> SecurityCheck {
-        let mut check = self.check_file_path(file_path, "delete");
-        if check.risk == ActionRisk::Safe || check.risk == ActionRisk::Low {
-            check.risk = ActionRisk::Medium;
-            check.warning = Some("⚠️ Удаление файла".to_string());
-        }
-        check
     }
 }
 

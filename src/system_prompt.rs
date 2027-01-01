@@ -16,7 +16,6 @@ use std::path::Path;
 /// ядра + проекта + скиллов/памяти, но далеко от «съесть контекст».
 pub const MAX_SYSTEM_CHARS: usize = 8000;
 /// Мягкие лимиты отдельных секций (подрезаются первыми при переполнении).
-const CAP_PROJECT: usize = 2000;
 const CAP_SKILLS: usize = 1200;
 const CAP_MEMORY: usize = 1000;
 const CAP_SESSION_HINTS: usize = 1600;

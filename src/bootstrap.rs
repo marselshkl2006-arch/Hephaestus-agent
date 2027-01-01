@@ -37,6 +37,16 @@ pub fn hephaestus_home() -> PathBuf {
         .join(".hephaestus")
 }
 
+/// Каталог временных и активно перезаписываемых данных (снапшоты,
+/// tool-output, логи) в /tmp (tmpfs в RAM), чтобы не изнашивать SSD.
+/// Если задан HEPHAESTUS_HOME (например, в тестах), использует его.
+pub fn hephaestus_temp_dir() -> PathBuf {
+    if std::env::var_os("HEPHAESTUS_HOME").is_some() {
+        return hephaestus_home();
+    }
+    std::env::temp_dir().join("hephaestus")
+}
+
 /// Распаковать примеры, если их ещё нет. Возвращает список созданных
 /// файлов (для подсказки при первом запуске). Существующие НЕ трогаем.
 pub fn ensure_examples() -> Vec<PathBuf> {

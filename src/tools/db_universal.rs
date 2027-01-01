@@ -88,7 +88,17 @@ fn resolve_url(raw: &str) -> Result<String, String> {
 /// Определяет, читающий ли SQL (fetch) или пишущий (execute + permission).
 fn is_read_query(sql: &str) -> bool {
     let head = sql.trim_start().split_whitespace().next().unwrap_or("").to_lowercase();
-    matches!(head.as_str(), "select" | "pragma" | "show" | "explain" | "with" | "desc" | "describe")
+    // `WITH` can finish with INSERT/UPDATE/DELETE. Treat it as a possible
+    // write: a needless confirmation is safer than a permission bypass.
+    matches!(head.as_str(), "select" | "pragma" | "show" | "explain" | "desc" | "describe")
+}
+
+fn is_redis_read_command(command: &str) -> bool {
+    matches!(command,
+        "GET" | "MGET" | "EXISTS" | "TTL" | "PTTL" | "TYPE" | "KEYS" | "SCAN" |
+        "HGET" | "HMGET" | "HGETALL" | "HEXISTS" | "HLEN" | "HKEYS" | "HVALS" |
+        "LRANGE" | "LLEN" | "LINDEX" | "SCARD" | "SISMEMBER" | "SMEMBERS" |
+        "ZRANGE" | "ZRANK" | "ZSCORE" | "ZCARD" | "PING" | "INFO" | "DBSIZE")
 }
 
 /// Привести Any-ячейку к JSON: перебор поддерживаемых типов.
@@ -214,7 +224,6 @@ impl Tool for DbQueryTool {
         };
 
         if read_query {
-            use sqlx::Row as _;
             let rows = match sqlx::query(sql).fetch_all(&pool).await {
                 Ok(r) => r,
                 Err(e) => return ToolResult::error(format!("sql: {e}")),
@@ -282,11 +291,13 @@ impl Tool for DbQueryTool {
 
 pub struct DbRedisTool {
     connections: Arc<DbConnections>,
+    permissions: Arc<crate::permissions::PermissionManager>,
+    engine: Arc<PermissionEngine>,
 }
 
 impl DbRedisTool {
-    pub fn new(connections: Arc<DbConnections>) -> Self {
-        Self { connections }
+    pub fn new(connections: Arc<DbConnections>, permissions: Arc<crate::permissions::PermissionManager>, engine: Arc<PermissionEngine>) -> Self {
+        Self { connections, permissions, engine }
     }
 }
 
@@ -316,14 +327,22 @@ impl Tool for DbRedisTool {
             Err(e) => return ToolResult::error(e),
         };
 
-        // WRITE-команды через permission (SET/DEL/...), чтение — свободно.
-        const WRITE_CMDS: &[&str] = &["SET", "DEL", "INCR", "DECR", "HSET", "HDEL", "LPUSH", "RPUSH", "LPOP", "RPOP", "EXPIRE", "FLUSHDB", "FLUSHALL", "SADD", "SREM", "ZADD", "ZREM", "RENAME", "SETEX", "MSET"];
         let upper = command.to_uppercase();
-        if WRITE_CMDS.contains(&upper.as_str()) && cfg.read_only {
-            return ToolResult::error(format!("🚫 '{name}' read_only=true — команда {upper} запрещена."));
+        if !is_redis_read_command(&upper) {
+            if cfg.read_only {
+                return ToolResult::error(format!("🚫 '{name}' read_only=true — команда {upper} запрещена."));
+            }
+            match self.engine.evaluate("db_write", name) {
+                Some(crate::permissions::RuleAction::Deny) => return ToolResult::error(format!("🚫 Запись в '{name}' запрещена правилом разрешений.")),
+                Some(crate::permissions::RuleAction::Allow) => {}
+                _ => match self.permissions.request("db_write", &format!("Redis-команда записи в '{name}': {upper}"), "", &format!("db:{name}")).await {
+                    Outcome::Granted => self.engine.audit_decision("db_write", name, "granted", "ask-interactive"),
+                    Outcome::Denied => return ToolResult::error("🚫 Пользователь ОТКЛОНИЛ запись в Redis."),
+                    Outcome::Expired => return ToolResult::error("⏳ Нет ответа на запрос записи за 3 минуты — отменено."),
+                },
+            }
         }
 
-        use redis::AsyncCommands as _;
         let client = match redis::Client::open(url.as_str()) {
             Ok(c) => c,
             Err(e) => return ToolResult::error(format!("redis url: {e}")),
@@ -435,8 +454,8 @@ pub fn create_db_tools(
     engine: Arc<PermissionEngine>,
 ) -> Vec<(&'static str, Arc<dyn Tool>)> {
     vec![
-        ("db_query", Arc::new(DbQueryTool::new(connections.clone(), permissions, engine))),
-        ("db_redis", Arc::new(DbRedisTool::new(connections.clone()))),
+        ("db_query", Arc::new(DbQueryTool::new(connections.clone(), permissions.clone(), engine.clone()))),
+        ("db_redis", Arc::new(DbRedisTool::new(connections.clone(), permissions, engine))),
         ("db_connections", Arc::new(DbListTool::new(connections))),
     ]
 }
@@ -502,7 +521,7 @@ mod tests {
     fn read_query_detection() {
         assert!(is_read_query("SELECT 1"));
         assert!(is_read_query("  explain analyze select 1"));
-        assert!(is_read_query("with t as (select 1) select * from t"));
+        assert!(!is_read_query("with t as (select 1) select * from t"));
         assert!(!is_read_query("INSERT INTO t VALUES (1)"));
         assert!(!is_read_query("update t set x=1"));
         assert!(!is_read_query("DROP TABLE t"));
@@ -570,7 +589,7 @@ mod tests {
             read_only: true,
             description: String::new(),
         });
-        let tool = DbRedisTool::new(Arc::new(DbConnections::new(map)));
+        let tool = DbRedisTool::new(Arc::new(DbConnections::new(map)), Arc::new(crate::permissions::PermissionManager::new()), Arc::new(PermissionEngine::new(vec![])));
         // read_only блокирует write-команду ДО сети.
         let res = tool.execute(&json!({"connection": "r", "command": "SET", "args": ["k", "v"]})).await;
         assert!(!res.success);

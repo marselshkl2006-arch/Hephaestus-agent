@@ -63,6 +63,7 @@ pub struct Task {
     pub metadata: HashMap<String, String>,
 }
 
+#[allow(dead_code)] // публичный API доски задач: подключена только часть (board_*)
 impl Task {
     pub fn new(title: &str) -> Self {
         let now = SystemTime::now()
@@ -187,6 +188,7 @@ pub struct TaskManager {
     current_id: u64,
 }
 
+#[allow(dead_code)] // публичный API доски задач: подключена только часть (board_*)
 impl TaskManager {
     pub fn new() -> Self {
         Self {
@@ -417,11 +419,6 @@ impl TaskStats {
         
         output
     }
-}
-
-/// Создать менеджер задач
-pub fn create_task_manager() -> TaskManager {
-    TaskManager::new()
 }
 
 #[cfg(test)]

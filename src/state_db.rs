@@ -35,8 +35,6 @@ pub mod meta_keys {
     pub const CLEAN_SHUTDOWN: &str = "clean_shutdown";
     pub const CRASH_STREAK: &str = "crash_streak";
     pub const JSON_MIGRATED: &str = "session_json_migrated";
-    pub const LAST_PROVIDER: &str = "last_provider";
-    pub const LAST_MODEL: &str = "last_model";
 }
 
 const SCHEMA: &str = r#"
@@ -467,7 +465,7 @@ impl StateDb {
                 let tool_call_id: Option<String> = r.get(3)?;
                 let tool_calls: Option<Vec<crate::llm::ToolUseBlock>> = tool_calls_raw
                     .and_then(|s| serde_json::from_str(&s).ok());
-                Ok(LLMMessage { role, content, tool_calls, tool_call_id })
+                Ok(LLMMessage { role, content, images: Vec::new(), tool_calls, tool_call_id })
             })?;
             let mut out = Vec::new();
             for row in it {
@@ -666,6 +664,7 @@ impl SessionHandle {
             self.db.replace_messages(sid, msgs);
         }
     }
+    #[allow(dead_code)] // блок B (docs/DEBT.md): используется тестами
     pub fn load_messages(&self) -> Vec<LLMMessage> {
         let sid = self.id();
         if sid >= 0 {

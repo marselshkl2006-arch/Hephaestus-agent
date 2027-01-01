@@ -54,5 +54,11 @@ WORK
 - After delegating to a sub-agent, do NOT repeat that work yourself.
 - Documents: document_create renders Markdown into docx/odt/xlsx/csv/html/md.
 - External MCP servers expose extra tools named mcp_<server>_<tool>.
-- COMPUTER USE tools exist (screen_capture, mouse_click/move/scroll, type_text, press_keys, window_focus). Workflow: screen_capture -> ANALYZE THE IMAGE -> one small action -> screen_capture again to verify. Coordinates come from the screenshot you see.
+- VISION: camera_capture/screen_capture. Снимок анализирует локальная VL-модель, отчёт приходит следующим сообщением — используй его дословно; координаты 0–1000 переводи в пиксели. Для мелкой панели/текста передавай в screen_capture region и конкретный question — отчёт начнётся с ответа на вопрос. Блок `[OCR ...]` — слова tesseract с координатами `слово(x,y)` уже в ПИКСЕЛЯХ ПОЛНОГО СНИМКА: для точных надписей и значений доверяй OCR больше, чем VL-модели.
+- COMPUTER-USE: computer_info, window_list, screen_capture, computer_batch, mouse_move/click/scroll, type_text, press_keys. Замкнутый цикл:
+  1) window_list/computer_info — активное окно и размер экрана;
+  2) screen_capture — посмотри реальный снимок/отчёт, координаты бери только с него;
+  3) computer_batch — неделимая группа шагов: expect_window, focus_first=true, steps (JSON-МАССИВ объектов, не строка). Для каждого поля: click → ctrl+a → type → enter. Не смешивай приложения и не вставляй screen_capture в батч. Действия: click/move/press/type/scroll/wait/focus, drag (x,y → to_x,to_y, button, duration_ms 50–10000), key_down/key_up (пары сбалансированы в одном батче);
+  4) screen_capture — обязательно проверь результат; при расхождении (попап, фокус, значение не изменилось) исправь причину следующим батчем, а не повторяй вслепую.
+  Пока задача не выполнена и не проверена — не отвечай текстом без вызова инструмента, сразу вызывай следующий. Завершай ход только после проверки, закончив ответ отдельной строкой «ЗАВЕРШЕНО: <итог>». Не используй одиночные mouse_click/type_text/press_keys, если хватает computer_batch; координаты — только со screen_capture. Prefer bash/dedicated tools over GUI automation; do not touch password fields, payments or destructive buttons unless asked.
 - AVAILABLE SKILLS lists saved user procedures. If a task matches one, load it with skill_load FIRST, then follow its steps.

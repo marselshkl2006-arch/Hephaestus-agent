@@ -20,9 +20,9 @@
 //! `/provider save <имя>` / `/provider use <имя>` в `repl.rs`.
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::collections::HashMap;
 use std::path::PathBuf;
-use serde_json::Value;
 
 use crate::llm::{LLMConfig, LLMProvider};
 
@@ -70,6 +70,21 @@ pub struct AgentConfig {
     /// на полезную работу. None — использовать основную модель.
     #[serde(default)]
     pub small_model: Option<String>,
+    /// VISION MODEL («сайдкар»): локальная мультимодальная модель Ollama
+    /// (`vision_model = "qwen3-vl:4b"`). Если задана, снимок камеры или
+    /// экрана сначала превращается ею в компактный ТЕКСТОВЫЙ отчёт, и
+    /// основная модель получает текст, а не base64. Это позволяет держать
+    /// одновременно «умную» текстовую модель и маленькую VL: 16 ГБ UMA
+    /// хватает на 4B VL рядом с облачной основной, а контекст не
+    /// раздувается картинками. None — старое поведение: изображение уходит
+    /// напрямую в основную модель (она должна быть мультимодальной).
+    #[serde(default)]
+    pub vision_model: Option<String>,
+    /// Адрес Ollama для vision-модели (по умолчанию http://localhost:11434).
+    /// Отдельный от основного провайдера: основная модель может быть
+    /// облачной, а VL — локальной.
+    #[serde(default)]
+    pub vision_base_url: Option<String>,
     /// PERMISSIONS-AS-DATA: декларативные правила разрешений, решают без
     /// вопроса человеку. Порядок = приоритет, последнее совпадение выигрывает:
     ///
@@ -143,6 +158,8 @@ impl Default for AgentConfig {
             profiles: HashMap::new(),
             work_dir: None,
             small_model: None,
+            vision_model: None,
+            vision_base_url: None,
             permissions: Default::default(),
             databases: HashMap::new(),
         }
@@ -188,7 +205,10 @@ impl AgentConfig {
         match std::fs::read_to_string(&path) {
             Ok(content) => match toml::from_str::<AgentConfig>(&content) {
                 Ok(cfg) => LoadResult::Loaded(cfg),
-                Err(e) => LoadResult::ParseError { default: Self::default(), error: e.to_string() },
+                Err(e) => LoadResult::ParseError {
+                    default: Self::default(),
+                    error: e.to_string(),
+                },
             },
             Err(_) => LoadResult::NotFound(Self::default()),
         }
@@ -244,7 +264,10 @@ impl AgentConfig {
             LoadResult::Loaded(c) => c,
             LoadResult::NotFound(_) => Self::default(),
             LoadResult::ParseError { error, .. } => {
-                return Err(format!("конфиг повреждён, не могу сохранить work_dir: {}", error));
+                return Err(format!(
+                    "конфиг повреждён, не могу сохранить work_dir: {}",
+                    error
+                ));
             }
         };
         cfg.work_dir = Some(path.display().to_string());
@@ -296,7 +319,9 @@ impl AgentConfig {
             }
         };
 
-        let base_url = self.base_url.clone()
+        let base_url = self
+            .base_url
+            .clone()
             .or_else(|| {
                 (provider == LLMProvider::Custom)
                     .then(|| std::env::var("CUSTOM_BASE_URL").ok())
@@ -313,7 +338,10 @@ impl AgentConfig {
                 "Custom требует API-адрес (base_url): одного ключа недостаточно, чтобы понять, куда отправлять запрос.\n\
                  Укажите URL вместе с ключом: /provider custom <модель> <base_url> [ключ]\n\
                  либо сохраните адрес в CUSTOM_BASE_URL и передайте только ключ: /provider custom <модель> <ключ>\n\
-                 Например для NVIDIA: /provider custom <модель> https://integrate.api.nvidia.com/v1 <ключ>\n\
+                 Для NVIDIA NIM из РФ используйте готовый релей: /provider nvidia [модель]\n\
+                 (Cloudflare Worker https://quiet-snow-40bb.marselshkl2006.workers.dev — ключ NVIDIA\n\
+                 хранится в Secret воркера; клиент резолвит workers.dev через Google DoH).\n\
+                 Либо свой Custom-эндпоинт: /provider custom <модель> <base_url> [ключ].\n\
                  ВАЖНО: base_url — это API-эндпоинт сервера (обычно оканчивается на /v1),\n\
                  а НЕ адрес веб-интерфейса чата в браузере (тот часто выглядит как\n\
                  http://host:port/#/chat/... — такой адрес рабочим НЕ будет: '#...' —\n\

@@ -41,6 +41,10 @@ pub struct SubAgentRunner {
     pub cfg: LLMConfig,
     pub workdir: WorkDir,
     pub permissions: Arc<crate::permissions::PermissionManager>,
+    /// VISION SIDECAR: копия настроек основного агента. Суб-агент с
+    /// камерой/экраном должен идти через ту же VL-модель, иначе base64
+    /// уйдёт в текстовую основную модель и запрос упадёт.
+    vision: StdMutex<Option<(String, Option<String>)>>,
     /// Реестр прикрепляется менеджером после сборки (OnceLock — как в
     /// SharedToolRegistry): на момент создания ToolsEnv реестра ещё нет.
     pub(crate) registry: std::sync::OnceLock<crate::tools::SharedToolRegistry>,
@@ -58,6 +62,7 @@ impl SubAgentRunner {
             cfg,
             workdir,
             permissions,
+            vision: StdMutex::new(None),
             registry: std::sync::OnceLock::new(),
             jobs: StdMutex::new(HashMap::new()),
             next_id: AtomicU64::new(1),
@@ -81,6 +86,7 @@ impl SubAgentRunner {
             },
             workdir: WorkDir::from_cwd(),
             permissions: Arc::new(crate::permissions::PermissionManager::new()),
+            vision: StdMutex::new(None),
             registry: std::sync::OnceLock::new(),
             jobs: StdMutex::new(HashMap::new()),
             next_id: AtomicU64::new(1),
@@ -90,6 +96,24 @@ impl SubAgentRunner {
     /// Прикрепить общий реестр (вызывает create_tools).
     pub fn attach_registry(&self, reg: crate::tools::SharedToolRegistry) {
         let _ = self.registry.set(reg);
+    }
+
+    /// Передать суб-агентам настройки vision-сайдкара основного агента.
+    pub fn set_vision(&self, model: Option<String>, base_url: Option<String>) {
+        if let Ok(mut v) = self.vision.lock() {
+            *v = model.map(|m| (m, base_url));
+        }
+    }
+
+    /// Снимок vision-настроек для `Agent::build_sub_agent`.
+    pub fn vision_snapshot(&self) -> (Option<String>, Option<String>) {
+        match self.vision.lock() {
+            Ok(v) => match v.as_ref() {
+                Some((m, b)) => (Some(m.clone()), b.clone()),
+                None => (None, None),
+            },
+            Err(_) => (None, None),
+        }
     }
 
     fn set_status(&self, id: &str, status: &str, result: String) {

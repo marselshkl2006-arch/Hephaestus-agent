@@ -113,6 +113,7 @@ where
 /// `time`, `&&`/`;`-цепочек) — используется `bash_tool.rs`, чтобы понять,
 /// что команде скорее всего нужен настоящий терминал (пароль, ssh-сессия
 /// с TTY), а не просто захват stdout/stderr.
+#[allow(dead_code)] // блок B (docs/DEBT.md): используется тестами
 pub fn looks_interactive(command: &str) -> bool {
     // Разбиваем по типичным разделителям команд, чтобы поймать
     // "cd /tmp && sudo apt update" не только "sudo apt update".

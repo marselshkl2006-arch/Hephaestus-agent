@@ -203,6 +203,9 @@ type PendingMap = Arc<StdMutex<HashMap<u64, tokio::sync::oneshot::Sender<Value>>
 
 enum Transport {
     Stdio {
+        // Держит дочерний процесс живым, пока живёт транспорт: поле
+        // намеренно не читается.
+        #[allow(dead_code)]
         child: tokio::process::Child,
         // Mutex, чтобы писать из request() и notify() при &self.
         stdin: Arc<tokio::sync::Mutex<tokio::process::ChildStdin>>,
@@ -669,12 +672,6 @@ impl McpSlot {
         }
     }
 
-    pub fn mark_dead(&self) {
-        if let Some(c) = self.conn.lock().ok().and_then(|g| g.clone()) {
-            c.dead.store(1, Ordering::Relaxed);
-        }
-    }
-
     fn clear_tools(&self) {
         let reg = match self.registry.get() {
             Some(r) => r,
@@ -697,14 +694,16 @@ impl McpSlot {
         self.set_conn(None);
         let conn = McpConnection::connect(&self.cfg).await?;
         let defs = conn.list_tools().await?;
-        let count = defs.len();
         let reg = self.registry.get().ok_or("реестр недоступен")?;
+        let mut count = 0usize;
         for def in &defs {
             let proxy = McpProxyTool::new(Arc::clone(self), &def, self.timeout_ms);
             let n = proxy.registry_name();
-            reg.register(n, Arc::new(proxy));
-            if let Ok(mut list) = self.names.lock() {
-                list.push(n.to_string());
+            if reg.register(n, Arc::new(proxy)) {
+                count += 1;
+                if let Ok(mut list) = self.names.lock() {
+                    list.push(n.to_string());
+                }
             }
         }
         conn.tool_count.store(count as u64, Ordering::Relaxed);

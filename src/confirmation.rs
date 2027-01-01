@@ -22,6 +22,7 @@ pub fn is_auto_confirm() -> bool {
 /// 
 /// # Returns
 /// `true` если пользователь подтвердил, `false` если отказался
+#[allow(dead_code)] // блок B (docs/DEBT.md): используется тестом
 pub fn ask_confirmation(prompt: &str, default: bool) -> bool {
     if is_auto_confirm() {
         return true;
@@ -42,31 +43,6 @@ pub fn ask_confirmation(prompt: &str, default: bool) -> bool {
     matches!(input.as_str(), "y" | "yes" | "да" | "д" | "+")
 }
 
-/// Запросить подтверждение для опасной операции
-pub fn ask_dangerous(prompt: &str) -> bool {
-    if is_auto_confirm() {
-        return true;
-    }
-
-    print!("⚠️  {} (y/N): ", prompt);
-    io::stdout().flush().unwrap();
-
-    let mut input = String::new();
-    io::stdin().read_line(&mut input).ok();
-    let input = input.trim().to_lowercase();
-
-    matches!(input.as_str(), "y" | "yes" | "да" | "д")
-}
-
-/// Запросить текстовый ввод от пользователя
-pub fn ask_input(prompt: &str) -> String {
-    print!("{}: ", prompt);
-    io::stdout().flush().unwrap();
-
-    let mut input = String::new();
-    io::stdin().read_line(&mut input).ok();
-    input.trim().to_string()
-}
 
 #[cfg(test)]
 mod tests {

@@ -24,6 +24,14 @@ pub mod subagent;
 pub mod md_skills;
 pub mod search_tools;
 pub mod db_universal;
+pub mod vision_tools;
+pub mod computer_tools;
+pub mod window_tools;
+pub mod services;
+
+mod service_tools;
+mod integration_tools;
+mod state_tools;
 
 use file_tools::*;
 use bash_tool::BashTool;
@@ -111,6 +119,42 @@ pub struct ToolMetadata {
     pub schema_version: u32,
 }
 
+/// Белый список инструментов из HEPHAESTUS_TOOL_WHITELIST (через запятую).
+/// None/пусто — ограничений нет (доступны все зарегистрированные).
+fn tool_whitelist() -> Option<Vec<String>> {
+    std::env::var("HEPHAESTUS_TOOL_WHITELIST")
+        .ok()
+        .map(|s| {
+            s.split(',')
+                .map(|n| n.trim().to_string())
+                .filter(|n| !n.is_empty())
+                .collect::<Vec<_>>()
+        })
+        .filter(|v| !v.is_empty())
+}
+
+/// Инструменты, отключённые по умолчанию для coding-агента (чтобы не
+/// раздувать контекст LLM 80+ лишними схемами; включаются через HEPHAESTUS_ALL_TOOLS=1
+/// или явный HEPHAESTUS_TOOL_WHITELIST).
+/// Отключаем по умолчанию только обёртки над CLI-утилитами (git, docker,
+/// run_tests, worktree), которые дублируют обычный `bash`. Всё остальное
+/// доступно; вернуть их можно через HEPHAESTUS_ALL_TOOLS=1.
+fn is_bloated_tool(name: &str) -> bool {
+    if std::env::var("HEPHAESTUS_ALL_TOOLS").as_deref() == Ok("1") {
+        return false;
+    }
+    name.starts_with("docker_")
+        || matches!(name, "git" | "worktree" | "run_tests")
+}
+
+/// Разрешён ли вызов инструмента `name` в этой сессии.
+fn tool_allowed(name: &str) -> bool {
+    match tool_whitelist() {
+        Some(allow) => allow.iter().any(|n| n == name),
+        None => !is_bloated_tool(name),
+    }
+}
+
 pub struct ToolRegistry {
     // RwLock (а не владеющий HashMap) — реестр должен допускать
     // ДИНАМИЧЕСКУЮ регистрацию после первичной сборки: инструменты с
@@ -127,28 +171,28 @@ impl ToolRegistry {
         }
     }
 
-    pub fn register(&self, name: &str, tool: Arc<dyn Tool>) {
+    /// Publish exactly one implementation for each public tool name.
+    /// A duplicate used to silently replace an already registered tool.
+    pub fn register(&self, name: &str, tool: Arc<dyn Tool>) -> bool {
+        if name != tool.name() {
+            crate::logging_system::get_logger().warning(
+                &format!("tool '{name}' rejected: implementation declares '{}'", tool.name()),
+                None,
+            );
+            return false;
+        }
         let mut tools = match self.tools.write() {
             Ok(t) => t,
-            Err(_) => return,
+            Err(_) => return false,
         };
-        if let Some(existing) = tools.get(name) {
-            if existing.schema_version() != tool.schema_version() {
-                // Не eprintln! — регистрация тоже может случиться уже
-                // после входа в TUI (напр. hot-reload набора инструментов
-                // в будущем), безопаснее сразу писать через файловый лог.
-                crate::logging_system::get_logger().warning(
-                    &format!(
-                        "инструмент '{}' переопределён с другой версией схемы ({} -> {})",
-                        name,
-                        existing.schema_version(),
-                        tool.schema_version()
-                    ),
-                    None,
-                );
-            }
+        if tools.contains_key(name) {
+            crate::logging_system::get_logger().warning(
+                &format!("tool '{name}' rejected: name is already registered"), None,
+            );
+            return false;
         }
         tools.insert(name.to_string(), tool);
+        true
     }
 
     /// Убрать инструмент из реестра (используется /mcp reload перед
@@ -161,6 +205,29 @@ impl ToolRegistry {
     }
 
     pub async fn execute(&self, name: &str, args: &Value) -> Option<ToolResult> {
+        // WHITELIST ИСПОЛНЕНИЯ: HEPHAESTUS_TOOL_WHITELIST раньше фильтровал
+        // только схемы, отправляемые LLM, а исполнение шло по всему
+        // реестру — модель могла «вспомнить» инструмент вне списка
+        // (например, bash или file_write в CU-сессии) и он выполнялся.
+        // Теперь вызов инструмента вне белого списка отклоняется ДО
+        // выполнения с понятной ошибкой для модели.
+        if !tool_allowed(name) {
+            crate::logging_system::warning(&format!(
+                "[whitelist] вызов '{name}' заблокирован: инструмента нет в HEPHAESTUS_TOOL_WHITELIST"
+            ));
+            let allowed = tool_whitelist().map(|v| v.join(", ")).unwrap_or_default();
+            let hint = if tool_allowed("computer_batch") {
+                " Для действий на экране вызови СРАЗУ инструмент computer_batch \
+                 с аргументами-объектом: expect_window (строка), focus_first=true, \
+                 keep_focus=true, steps — JSON-МАССИВ объектов шагов (НЕ строка)."
+            } else {
+                ""
+            };
+            return Some(ToolResult::error(format!(
+                "🚫 Инструмент {name} запрещён в этой сессии (HEPHAESTUS_TOOL_WHITELIST). \
+                 Не вызывай {name} снова; доступны только: {allowed}.{hint}"
+            )));
+        }
         // Клонируем Arc под коротким read-локом; сам вызов инструмента —
         // БЕЗ лока (await с RwLockReadGuard был бы препятствием для
         // параллельных вызовов и риском дедлока).
@@ -214,6 +281,11 @@ impl ToolRegistry {
             Err(_) => return Vec::new(),
         };
         let mut names: Vec<&String> = tools.keys().collect();
+        if let Some(allow) = tool_whitelist() {
+            names.retain(|name| allow.iter().any(|n| n == *name));
+        } else {
+            names.retain(|name| !is_bloated_tool(name));
+        }
         names.sort(); // стабильный порядок — не обязательно для API, но упрощает диагностику/логи
         names
             .into_iter()
@@ -254,13 +326,14 @@ impl SharedToolRegistry {
 
     /// Динамическая регистрация ПОСЛЕ сборки реестра — так в общий набор
     /// попадают инструменты с MCP-серверов (см. src/mcp.rs).
-    pub fn register(&self, name: &str, tool: Arc<dyn Tool>) {
+    pub fn register(&self, name: &str, tool: Arc<dyn Tool>) -> bool {
         if let Some(registry) = self.0.get() {
-            registry.register(name, tool);
+            registry.register(name, tool)
         } else {
             crate::logging_system::warning(
                 &format!("register('{}') до инициализации реестра — проигнорировано", name),
             );
+            false
         }
     }
 
@@ -299,8 +372,6 @@ pub struct ToolsEnv {
     /// Общий план задачи: ОДИН экземпляр на Agent и инструменты
     /// (todo_write пишет его, подсказка в system prompt читает).
     pub todos: Arc<crate::todo_tools::TodoBoard>,
-    /// Конфиг LLM + фабрика суб-агентов (agent_spawn/status/result).
-    pub llm_config: crate::llm::LLMConfig,
     pub subagents: Arc<crate::tools::subagent::SubAgentRunner>,
 }
 
@@ -315,7 +386,7 @@ pub struct ToolsEnv {
 /// `env.permissions` — подтверждения опасных действий как в opencode
 /// ("один раз / всегда / нет"): см. src/permissions.rs.
 pub fn create_tools(env: ToolsEnv) -> SharedToolRegistry {
-    let ToolsEnv { workdir, monitoring, permissions, engine, databases, todos, llm_config: _, subagents } = env;
+    let ToolsEnv { workdir, monitoring, permissions, engine, databases, todos, subagents } = env;
     let registry = ToolRegistry::new();
 
     let cache = FileCache::default();
@@ -406,6 +477,53 @@ pub fn create_tools(env: ToolsEnv) -> SharedToolRegistry {
 
     registry.register("ask_user", Arc::new(ask_user::AskUserTool::new()));
 
+    // Зрение: камера и экран. Захват — блокирующий, внутри инструментов
+    // уходит в spawn_blocking; доступ спрашивается через PermissionManager.
+    registry.register("camera_list", Arc::new(vision_tools::CameraListTool));
+    registry.register(
+        "camera_capture",
+        Arc::new(vision_tools::CameraCaptureTool::new(permissions.clone())),
+    );
+    registry.register("screen_list", Arc::new(vision_tools::ScreenListTool));
+    registry.register(
+        "screen_capture",
+        Arc::new(vision_tools::ScreenCaptureTool::new(permissions.clone())),
+    );
+
+    // Computer use: мышь и клавиатура (enigo). Разрешения — отдельно для
+    // мыши и клавиатуры, чтобы «всегда» не выдавало сразу всё.
+    registry.register("computer_info", Arc::new(computer_tools::ComputerInfoTool));
+    registry.register(
+        "mouse_move",
+        Arc::new(computer_tools::MouseMoveTool::new(permissions.clone())),
+    );
+    registry.register(
+        "mouse_click",
+        Arc::new(computer_tools::MouseClickTool::new(permissions.clone())),
+    );
+    registry.register(
+        "mouse_scroll",
+        Arc::new(computer_tools::MouseScrollTool::new(permissions.clone())),
+    );
+    registry.register(
+        "type_text",
+        Arc::new(computer_tools::TypeTextTool::new(permissions.clone())),
+    );
+    registry.register(
+        "press_keys",
+        Arc::new(computer_tools::PressKeysTool::new(permissions.clone())),
+    );
+    registry.register(
+        "computer_batch",
+        Arc::new(computer_tools::ComputerBatchTool::new(permissions.clone())),
+    );
+    // Окна: список/фокус через kdotool (KWin Wayland), с X11-фолбэком.
+    registry.register("window_list", Arc::new(window_tools::WindowListTool));
+    registry.register(
+        "window_focus",
+        Arc::new(window_tools::WindowFocusTool::new(permissions.clone())),
+    );
+
     registry.register("diagram", Arc::new(diagram_tool::DiagramTool::new()));
     registry.register("verify_result", Arc::new(result_verifier::VerifyResultTool::new()));
     registry.register("config_get", Arc::new(config_tools::ConfigGetTool::new()));
@@ -418,22 +536,21 @@ pub fn create_tools(env: ToolsEnv) -> SharedToolRegistry {
 
     // --- Итерация 5: инструменты, ранее написанные в src/*.rs, но никогда
     // не подключённые ни через `mod`, ни через ToolRegistry (см. STATUS_RU.md).
-    // Обёртки над ними — в src/extra_tools.rs (crate::extra_tools), т.к. сами
-    // модули (cron_tools, database_tools, ...) объявлены на верхнем уровне
-    // src/, а не под src/tools/.
-    for (name, tool) in crate::extra_tools::create_extra_tools() {
+    // Обёртки над ними — в src/tools/service_tools.rs; сами сервисные
+    // модули (cron_tools, docker_tools, ...) остаются на верхнем уровне.
+    for (name, tool) in service_tools::create_service_tools() {
         registry.register(name, tool);
     }
 
     // --- Итерация 6: vector_search, repomap, model_detector, monitoring,
-    // package_tools, project_analyzer — обёртки в src/extra_tools2.rs.
-    for (name, tool) in crate::extra_tools2::create_extra_tools2(workdir.clone(), monitoring) {
+    // package_tools, project_analyzer — обёртки в src/tools/integration_tools.rs.
+    for (name, tool) in integration_tools::create_integration_tools(workdir.clone(), monitoring) {
         registry.register(name, tool);
     }
 
     // --- Итерация 7: caching.rs, task_manager.rs (доска "board_*"),
-    // learning.rs — обёртки в src/extra_tools3.rs.
-    for (name, tool) in crate::extra_tools3::create_extra_tools3() {
+    // learning.rs — обёртки в src/tools/state_tools.rs.
+    for (name, tool) in state_tools::create_state_tools() {
         registry.register(name, tool);
     }
 

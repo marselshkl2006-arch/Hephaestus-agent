@@ -1,0 +1,15 @@
+[package]
+name = "hephaestus-computer"
+version = "0.1.0"
+edition = "2021"
+description = "Симуляция мыши и клавиатуры для computer use (Windows/Linux/macOS)"
+license = "MIT"
+
+[dependencies]
+# x11rb — дефолтный бэкенд Linux (чистый Rust); wayland — попытка
+# wlr-virtual-pointer на wlroots-композиторах, с откатом на X11/XWayland.
+enigo = { version = "0.6.1", features = ["wayland"] }
+# X11-буфер обмена (через XWayland) для вставки Unicode в canvas-редакторы,
+# которые игнорируют Wayland commit_string.
+x11rb = "0.13"
+thiserror = "1.0"

@@ -19,17 +19,6 @@ fn registry_with_all() -> (crate::tools::SharedToolRegistry, std::path::PathBuf)
     let engine = std::sync::Arc::new(crate::permissions::PermissionEngine::new(vec![]));
     let databases = std::sync::Arc::new(crate::tools::db_universal::DbConnections::empty());
     let todos = std::sync::Arc::new(crate::todo_tools::TodoBoard::new());
-    let llm_config = crate::llm::LLMConfig {
-        provider: crate::llm::LLMProvider::Ollama,
-        model: "test".into(),
-        api_key: None,
-        base_url: None,
-        temperature: 0.1,
-        max_tokens: 128,
-        stream: false,
-        extra_headers: Default::default(),
-        extra_body: None,
-    };
     let subagents = crate::tools::subagent::SubAgentRunner::empty();
     let env = crate::tools::ToolsEnv {
         workdir,
@@ -38,7 +27,6 @@ fn registry_with_all() -> (crate::tools::SharedToolRegistry, std::path::PathBuf)
         engine,
         databases,
         todos,
-        llm_config,
         subagents,
     };
     let registry = crate::tools::create_tools(env);

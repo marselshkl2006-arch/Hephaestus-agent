@@ -116,16 +116,6 @@ impl SessionManager {
         sessions
     }
 
-    pub fn delete(&self, session_id: &str) -> bool {
-        let path = self.dir.join(format!("{}.json", session_id));
-        if path.exists() {
-            let _ = fs::remove_file(&path);
-            true
-        } else {
-            false
-        }
-    }
-
     fn auto_summary(&self, messages: &[Message]) -> String {
         for msg in messages {
             if msg.role == "user" {

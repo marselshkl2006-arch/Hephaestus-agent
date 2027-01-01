@@ -9,6 +9,7 @@ use serde_json::Value;
 use std::path::PathBuf;
 
 /// Шаг выполнения цели — реальный вызов инструмента.
+#[allow(dead_code)] // tool/params заполняются, но в отчёт пока не выводятся
 #[derive(Debug, Clone)]
 pub struct GoalStep {
     pub step_num: usize,
@@ -20,6 +21,7 @@ pub struct GoalStep {
 }
 
 /// Статус шага.
+#[allow(dead_code)] // Pending зарезервирован под будущий планировщик
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GoalStepStatus {
     Pending,
@@ -28,6 +30,7 @@ pub enum GoalStepStatus {
 }
 
 /// Цель — описание и список выполненных шагов.
+#[allow(dead_code)] // description хранится для отчёта, но пока не читается
 #[derive(Debug, Clone)]
 pub struct Goal {
     pub description: String,
@@ -37,6 +40,7 @@ pub struct Goal {
 }
 
 /// Статус цели.
+#[allow(dead_code)] // Planning зарезервирован под будущий планировщик
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GoalStatus {
     Planning,

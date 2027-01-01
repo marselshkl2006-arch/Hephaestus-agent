@@ -1,7 +1,8 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
-use std::env;
+use std::net::{IpAddr, SocketAddr};
+use std::time::Duration;
 use thiserror::Error;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -13,6 +14,10 @@ pub enum LLMProvider {
     KoboldCpp,
     LlamaServer,
     Custom,
+    /// NVIDIA NIM через Cloudflare Worker-релей: ключ NVIDIA живёт
+    /// только в Secret воркера, клиент ходит на *.workers.dev (DoH-пиннинг
+    /// IP обходит блокировку DNS у российских провайдеров).
+    Nvidia,
 }
 
 impl LLMProvider {
@@ -29,6 +34,7 @@ impl LLMProvider {
             LLMProvider::KoboldCpp => "koboldcpp",
             LLMProvider::LlamaServer => "llama_server",
             LLMProvider::Custom => "custom",
+            LLMProvider::Nvidia => "nvidia",
         }
     }
 
@@ -44,6 +50,7 @@ impl LLMProvider {
             "koboldcpp" | "kobold" => Some(LLMProvider::KoboldCpp),
             "llama_server" | "llamaserver" | "llama.cpp" | "llamacpp" => Some(LLMProvider::LlamaServer),
             "custom" => Some(LLMProvider::Custom),
+            "nvidia" | "nim" | "nemotron" => Some(LLMProvider::Nvidia),
             _ => None,
         }
     }
@@ -57,6 +64,7 @@ impl LLMProvider {
             LLMProvider::KoboldCpp,
             LLMProvider::LlamaServer,
             LLMProvider::Custom,
+            LLMProvider::Nvidia,
         ]
     }
 
@@ -70,6 +78,7 @@ impl LLMProvider {
             LLMProvider::KoboldCpp => "KoboldCPP (локальная)",
             LLMProvider::LlamaServer => "llama.cpp server (локальная)",
             LLMProvider::Custom => "Custom (свой OpenAI-совместимый эндпоинт)",
+            LLMProvider::Nvidia => "NVIDIA NIM (через Cloudflare Worker)",
         }
     }
 
@@ -82,6 +91,8 @@ impl LLMProvider {
             LLMProvider::OpenRouter => Some("OPENROUTER_API_KEY"),
             LLMProvider::Ollama | LLMProvider::KoboldCpp | LLMProvider::LlamaServer => None,
             LLMProvider::Custom => Some("CUSTOM_API_KEY"),
+            // Ключ NVIDIA хранится в Secret воркера, клиенту он не нужен.
+            LLMProvider::Nvidia => None,
         }
     }
 
@@ -96,6 +107,7 @@ impl LLMProvider {
             // клиента вообще (заглушка "not implemented"). Теперь он
             // обслуживается стандартным OpenAI-совместимым клиентом.
             LLMProvider::OpenRouter => Some("https://openrouter.ai/api/v1"),
+            LLMProvider::Nvidia => Some(NVIDIA_RELAY_URL),
             _ => None,
         }
     }
@@ -105,6 +117,14 @@ impl LLMProvider {
 pub struct LLMMessage {
     pub role: String,
     pub content: String,
+    /// Мультимодальные вложения: `data:image/png;base64,...` (PNG/JPEG).
+    /// Один элемент = одно изображение. Сериализуется под каждого
+    /// провайдера вручную (Ollama — чистый base64, OpenAI — image_url,
+    /// Anthropic — блок image). `serde(skip)`: base64 НИКОГДА не попадает
+    /// в session.json/чекпоинты/SQLite — история переживает перезапуск,
+    /// но без тяжёлых бинарных данных.
+    #[serde(skip)]
+    pub images: Vec<String>,
     #[serde(default)]
     pub tool_calls: Option<Vec<ToolUseBlock>>,
     /// Для role=="tool": id вызова, на который это ответ (формат OpenAI
@@ -116,20 +136,25 @@ pub struct LLMMessage {
 
 impl LLMMessage {
     pub fn user(content: String) -> Self {
-        Self { role: "user".to_string(), content, tool_calls: None, tool_call_id: None }
+        Self { role: "user".to_string(), content, images: Vec::new(), tool_calls: None, tool_call_id: None }
+    }
+
+    /// Пользовательское сообщение с изображениями (data URL).
+    pub fn user_with_images(content: String, images: Vec<String>) -> Self {
+        Self { role: "user".to_string(), content, images, tool_calls: None, tool_call_id: None }
     }
 
     pub fn assistant(content: String) -> Self {
-        Self { role: "assistant".to_string(), content, tool_calls: None, tool_call_id: None }
+        Self { role: "assistant".to_string(), content, images: Vec::new(), tool_calls: None, tool_call_id: None }
     }
 
     pub fn system(content: String) -> Self {
-        Self { role: "system".to_string(), content, tool_calls: None, tool_call_id: None }
+        Self { role: "system".to_string(), content, images: Vec::new(), tool_calls: None, tool_call_id: None }
     }
 
     /// Ответ на вызов инструмента — role:"tool" с id исходного вызова.
     pub fn tool_result(call_id: String, content: String) -> Self {
-        Self { role: "tool".to_string(), content, tool_calls: None, tool_call_id: Some(call_id) }
+        Self { role: "tool".to_string(), content, images: Vec::new(), tool_calls: None, tool_call_id: Some(call_id) }
     }
 
 
@@ -137,10 +162,23 @@ impl LLMMessage {
     /// — раньше реконструировалось с input:{} и модель видела вызовы без
     /// параметров, сбиваясь при продолжении цепочки).
     pub fn assistant_with_tools(content: String, calls: Vec<ToolUseBlock>) -> Self {
-        Self { role: "assistant".to_string(), content, tool_calls: Some(calls), tool_call_id: None }
+        Self { role: "assistant".to_string(), content, images: Vec::new(), tool_calls: Some(calls), tool_call_id: None }
     }
 
 
+}
+
+/// Разобрать data URL на `(mime, base64)`. Если строка — уже чистый
+/// base64 (или нестандартный URL), считаем её PNG.
+fn split_image_data(s: &str) -> (&str, &str) {
+    if let Some(rest) = s.strip_prefix("data:") {
+        if let Some((meta, data)) = rest.split_once(',') {
+            let mime = meta.split(';').next().unwrap_or("image/png");
+            let mime = if mime.is_empty() { "image/png" } else { mime };
+            return (mime, data);
+        }
+    }
+    ("image/png", s)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -202,10 +240,6 @@ pub trait LLMClient: Send + Sync {
         on_text(r.content.clone());
         Ok(r)
     }
-
-    async fn chat(&self, messages: &[LLMMessage]) -> Result<LLMResponse, LLMError> {
-        self.complete(messages, None).await
-    }
 }
 
 #[derive(Error, Debug)]
@@ -216,30 +250,6 @@ pub enum LLMError {
     Json(#[from] serde_json::Error),
     #[error("API error: {0}")]
     Api(String),
-    #[error("Configuration error: {0}")]
-    Config(String),
-}
-
-pub fn auto_detect_provider() -> (LLMProvider, String) {
-    if let Ok(_url) = env::var("LLAMA_SERVER_URL") {
-        let model = env::var("LLAMA_MODEL").unwrap_or_else(|_| "qwen3.6-27b-uncensored".to_string());
-        return (LLMProvider::LlamaServer, model);
-    }
-    if env::var("ANTHROPIC_API_KEY").is_ok() {
-        return (LLMProvider::Anthropic, "claude-3-5-sonnet-20241022".to_string());
-    }
-    if env::var("OPENROUTER_API_KEY").is_ok() {
-        let model = env::var("OPENROUTER_MODEL").unwrap_or_else(|_| "qwen/qwen-2.5-coder-32b-instruct".to_string());
-        return (LLMProvider::OpenRouter, model);
-    }
-    if env::var("OPENAI_API_KEY").is_ok() {
-        return (LLMProvider::OpenAI, "gpt-4o".to_string());
-    }
-    if env::var("OLLAMA_HOST").is_ok() {
-        let model = env::var("OLLAMA_MODEL").unwrap_or_else(|_| "llama3.2:3b".to_string());
-        return (LLMProvider::Ollama, model);
-    }
-    (LLMProvider::Ollama, "llama3.2:3b".to_string())
 }
 
 pub fn create_llm_client(config: LLMConfig) -> Box<dyn LLMClient> {
@@ -252,7 +262,7 @@ pub fn create_llm_client(config: LLMConfig) -> Box<dyn LLMClient> {
         // Chat Completions API (/v1/chat/completions) — включая боевой
         // сетап (--provider custom --base-url .../v1), который раньше
         // никогда реально не работал бы против такого сервера.
-        LLMProvider::OpenAI | LLMProvider::LlamaServer | LLMProvider::Custom | LLMProvider::KoboldCpp => {
+        LLMProvider::OpenAI | LLMProvider::LlamaServer | LLMProvider::Custom | LLMProvider::KoboldCpp | LLMProvider::Nvidia => {
             Box::new(OpenAICompatibleClient::new(config))
         }
         LLMProvider::OpenRouter => {
@@ -326,7 +336,18 @@ impl OllamaClient {
                 }
                 _ => {
                     if msg.role != "system" {
-                        out.push(serde_json::json!({"role": msg.role, "content": msg.content}));
+                        // Мультимодальность Ollama: поле "images" —
+                        // МАССИВ ЧИСТОГО base64 (без data:-префикса).
+                        let mut body = serde_json::json!({"role": msg.role, "content": msg.content});
+                        if !msg.images.is_empty() {
+                            let images: Vec<&str> = msg
+                                .images
+                                .iter()
+                                .map(|s| split_image_data(s).1)
+                                .collect();
+                            body["images"] = serde_json::json!(images);
+                        }
+                        out.push(body);
                     }
                 }
             }
@@ -607,14 +628,204 @@ impl LLMClient for OllamaClient {
 // (/api/chat) и другой формат тела запроса, так что боевой сетап
 // (--provider custom) фактически никогда не работал бы против
 // OpenAI-совместимого сервера.
+/// Cloudflare Worker-релей NVIDIA NIM (см. `NVIDIA_NIM_Rust_Guide.md`):
+/// ключ NVIDIA хранится только в Secret воркера, поэтому клиенту он не нужен.
+pub const NVIDIA_RELAY_URL: &str = "https://quiet-snow-40bb.marselshkl2006.workers.dev";
+pub const NVIDIA_DEFAULT_MODEL: &str = "nvidia/nemotron-3.5-lightning-30b-a3b";
+
+fn is_workers_dev_host(host: &str) -> bool {
+    host.trim_end_matches('.').to_ascii_lowercase().ends_with(".workers.dev")
+}
+
+#[derive(Deserialize)]
+struct DohResponse {
+    #[serde(rename = "Answer")]
+    answer: Option<Vec<DohAnswer>>,
+}
+
+#[derive(Deserialize)]
+struct DohAnswer {
+    #[serde(rename = "type")]
+    record_type: u16,
+    data: String,
+}
+
+/// Резолв A-записи через Google DoH (8.8.8.8/resolve). Нужен, потому что
+/// зона `workers.dev` у российских провайдеров часто отравлена/не резолвится
+/// обычным DNS, а прямой запрос к NVIDIA NIM с российских IP даёт HTTP 403.
+async fn resolve_host_via_doh(host: &str) -> Result<IpAddr, String> {
+    let doh_client = reqwest::Client::builder()
+        // Сертификат выписан на dns.google, а соединяемся по IP 8.8.8.8
+        // с подменённым Host — проверку цепочки для этого запроса отключаем.
+        .danger_accept_invalid_certs(true)
+        .timeout(Duration::from_secs(4))
+        .build()
+        .map_err(|e| e.to_string())?;
+    let url = "https://8.8.8.8/resolve";
+    let resp: DohResponse = doh_client
+        .get(url)
+        .header("Host", "dns.google")
+        .query(&[("name", host), ("type", "A")])
+        .send()
+        .await
+        .map_err(|e| e.to_string())?
+        .json()
+        .await
+        .map_err(|e| e.to_string())?;
+    if let Some(answers) = resp.answer {
+        for ans in answers {
+            if ans.record_type == 1 {
+                if let Ok(ip) = ans.data.parse::<IpAddr>() {
+                    return Ok(ip);
+                }
+            }
+        }
+    }
+    Err(format!("DoH: нет A-записи для {}", host))
+}
+
+/// Если шлюз вернул пустой `content`, но модель успела что-то написать в
+/// `reasoning_content` (Nemotron/Qwen с включённым thinking), отдаём
+/// последнюю непустую строку рассуждения, чтобы ход не пропал в пустоту.
+fn fallback_reasoning_line(reasoning: &str) -> Option<String> {
+    reasoning
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .last()
+        .map(str::to_string)
+}
+
 pub struct OpenAICompatibleClient {
     config: LLMConfig,
-    client: reqwest::Client,
+    /// Ленивая инициализация: для `*.workers.dev` нужно асинхронно сходить
+    /// в DoH и собрать клиент с `resolve(host -> IP)`, а `new()` синхронный.
+    client: tokio::sync::OnceCell<reqwest::Client>,
 }
 
 impl OpenAICompatibleClient {
     pub fn new(config: LLMConfig) -> Self {
-        Self { config, client: reqwest::Client::new() }
+        Self { config, client: tokio::sync::OnceCell::new() }
+    }
+
+    /// Хост и порт базового URL (для DoH-пиннинга и `Connection: close`).
+    fn base_host_port(&self) -> Option<(String, u16)> {
+        let base = self
+            .config
+            .base_url
+            .clone()
+            .unwrap_or_else(|| "https://api.openai.com/v1".to_string());
+        let url = reqwest::Url::parse(&base).ok()?;
+        let host = url.host_str()?.trim_matches(['[', ']']).to_string();
+        let port = url.port_or_known_default().unwrap_or(443);
+        Some((host, port))
+    }
+
+    /// Запрос идёт через Cloudflare Worker (`*.workers.dev`) либо явный
+    /// провайдер NVIDIA: включаем DoH-пиннинг и обход keep-alive ТСПУ.
+    fn uses_worker_relay(&self) -> bool {
+        self.config.provider == LLMProvider::Nvidia
+            || self
+                .base_host_port()
+                .map(|(host, _)| is_workers_dev_host(&host))
+                .unwrap_or(false)
+    }
+
+    async fn http_client(&self) -> Result<&reqwest::Client, LLMError> {
+        self.client
+            .get_or_try_init(|| async {
+                let mut builder = reqwest::Client::builder()
+                    .connect_timeout(Duration::from_secs(15))
+                    .timeout(Duration::from_secs(600))
+                    // TCP keepalive для простаивающих сокетов: ОС сама
+                    // проверяет живость соединения в пуле.
+                    .tcp_keepalive(Some(Duration::from_secs(30)));
+                if self.uses_worker_relay() {
+                    // KEEP-ALIVE через Cloudflare Worker: даёт экономию
+                    // TLS-хендшейка на каждом ходе (минус ~0.3–0.8 с к
+                    // ответу). ТСПУ иногда рвёт простаивающие соединения
+                    // (os error 10054 / connection closed) — поэтому:
+                    // 1) короткий idle-таймаут пула (свежие сокеты — реже
+                    //    попадаем под обрыв); 2) обрывы транспорта
+                    //    классифицируются как Network и ретраятся в
+                    //    Agent::chat (см. error_handler::classify).
+                    // HEPHAESTUS_HTTP_KEEPALIVE=0 — аварийный откат на
+                    // Connection: close без пула.
+                    let keepalive = std::env::var("HEPHAESTUS_HTTP_KEEPALIVE")
+                        .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no"))
+                        .unwrap_or(true);
+                    if keepalive {
+                        builder = builder
+                            .pool_max_idle_per_host(2)
+                            .pool_idle_timeout(Some(Duration::from_secs(20)));
+                    } else {
+                        builder = builder.pool_max_idle_per_host(0);
+                    }
+                    if let Some((host, port)) = self.base_host_port() {
+                        if is_workers_dev_host(&host) {
+                            match resolve_host_via_doh(&host).await {
+                                Ok(ip) => {
+                                    crate::logging_system::info(&format!(
+                                        "[llm] DoH: {} -> {}, пиню IP в HTTP-клиент",
+                                        host, ip
+                                    ));
+                                    builder = builder.resolve(&host, SocketAddr::new(ip, port));
+                                }
+                                Err(e) => {
+                                    // Не валим запуск: вдруг системный DNS/прокси
+                                    // всё же работает — попробуем обычный резолв.
+                                    crate::logging_system::warning(&format!(
+                                        "[llm] DoH не сработал для {} ({}), fallback на системный DNS",
+                                        host, e
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+                builder.build().map_err(LLMError::Http)
+            })
+            .await
+    }
+
+    /// Заголовки запроса: Bearer, профильные extra_headers и (только при
+    /// отключённом keep-alive) Connection: close для релея — профиль может
+    /// осознанно переопределить.
+    fn build_request(&self, client: &reqwest::Client, body: &Value) -> reqwest::RequestBuilder {
+        let mut req = client.post(self.endpoint()).json(body);
+        if let Some(key) = &self.config.api_key {
+            if !key.is_empty() {
+                req = req.bearer_auth(key);
+            }
+        }
+        if self.uses_worker_relay() {
+            let keepalive = std::env::var("HEPHAESTUS_HTTP_KEEPALIVE")
+                .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no"))
+                .unwrap_or(true);
+            if !keepalive {
+                req = req.header("Connection", "close");
+            }
+        }
+        self.apply_profile_headers(req)
+    }
+
+    /// Для NVIDIA/Nemotron отключаем скрытые размышления по умолчанию
+    /// (`chat_template_kwargs.enable_thinking = false`), иначе модель может
+    /// потратить весь `max_tokens` на reasoning и вернуть пустой content.
+    /// extra_body профиля применяется поверх и может переопределить флаг.
+    fn apply_nvidia_thinking_default(&self, body: &mut Value) {
+        let nvidia_model = self.config.model.to_ascii_lowercase().contains("nemotron")
+            || self.config.model.to_ascii_lowercase().contains("nvidia/");
+        if !self.uses_worker_relay() && !nvidia_model {
+            return;
+        }
+        let Some(target) = body.as_object_mut() else { return; };
+        let kwargs = target
+            .entry("chat_template_kwargs")
+            .or_insert_with(|| serde_json::json!({}));
+        if let Some(map) = kwargs.as_object_mut() {
+            map.entry("enable_thinking").or_insert(serde_json::json!(false));
+        }
     }
 
     /// Тестовый доступ к сборке истории (регресс-тест sanitizer-а
@@ -629,7 +840,13 @@ impl OpenAICompatibleClient {
             .config
             .base_url
             .clone()
-            .unwrap_or_else(|| "https://api.openai.com/v1".to_string());
+            .unwrap_or_else(|| {
+                if self.config.provider == LLMProvider::Nvidia {
+                    NVIDIA_RELAY_URL.to_string()
+                } else {
+                    "https://api.openai.com/v1".to_string()
+                }
+            });
         let base = base.trim_end_matches('/');
         if base.ends_with("/v1") {
             format!("{base}/chat/completions")
@@ -738,7 +955,23 @@ impl OpenAICompatibleClient {
                     }));
                 }
                 _ => {
-                    out.push(serde_json::json!({"role": msg.role, "content": msg.content}));
+                    // Мультимодальность OpenAI/OpenRouter: content — массив
+                    // частей text + image_url. data URL принимается напрямую.
+                    if msg.images.is_empty() {
+                        out.push(serde_json::json!({"role": msg.role, "content": msg.content}));
+                    } else {
+                        let mut parts: Vec<Value> = Vec::new();
+                        if !msg.content.is_empty() {
+                            parts.push(serde_json::json!({"type": "text", "text": msg.content}));
+                        }
+                        for img in &msg.images {
+                            parts.push(serde_json::json!({
+                                "type": "image_url",
+                                "image_url": {"url": img},
+                            }));
+                        }
+                        out.push(serde_json::json!({"role": msg.role, "content": parts}));
+                    }
                 }
             }
         }
@@ -746,15 +979,31 @@ impl OpenAICompatibleClient {
     }
 
     async fn send(&self, body: Value) -> Result<LLMResponse, LLMError> {
-        let mut request = self.client.post(self.endpoint()).json(&body);
-        if let Some(key) = &self.config.api_key {
-            if !key.is_empty() {
-                request = request.bearer_auth(key);
+        let client = self.http_client().await?;
+        // ТСПУ/нестабильный релей могут сбросить соединение (os error 10054):
+        // один повтор через 300 мс, как в проверенном nvidia-клиенте.
+        let mut last_err: Option<reqwest::Error> = None;
+        let mut response = None;
+        for attempt in 0..2 {
+            match self.build_request(client, &body).send().await {
+                Ok(resp) => {
+                    response = Some(resp);
+                    break;
+                }
+                Err(e) => {
+                    last_err = Some(e);
+                    if attempt == 0 {
+                        tokio::time::sleep(Duration::from_millis(300)).await;
+                    }
+                }
             }
         }
-        request = self.apply_profile_headers(request);
-
-        let response = request.send().await?;
+        let response = response.ok_or_else(|| {
+            LLMError::Api(format!(
+                "Запрос не отправлен после 2 попыток: {}",
+                last_err.map(|e| e.to_string()).unwrap_or_default()
+            ))
+        })?;
         let status = response.status();
         // Совместимые API иногда возвращают HTML или plain text (например,
         // от CDN/proxy) вместо JSON. Раньше `response.json()` скрывал такой
@@ -777,7 +1026,17 @@ impl OpenAICompatibleClient {
 
         let choice = &data["choices"][0];
         let message = &choice["message"];
-        let content = message["content"].as_str().unwrap_or("").to_string();
+        let mut content = message["content"].as_str().unwrap_or("").to_string();
+        if content.trim().is_empty() {
+            if let Some(reasoning) = message["reasoning_content"].as_str() {
+                if let Some(line) = fallback_reasoning_line(reasoning) {
+                    crate::logging_system::warning(
+                        "[llm] пустой content — беру последнюю строку reasoning_content",
+                    );
+                    content = line;
+                }
+            }
+        }
         let stop_reason = choice["finish_reason"].as_str().unwrap_or("stop").to_string();
         let model = data["model"].as_str().unwrap_or(&self.config.model).to_string();
 
@@ -825,6 +1084,7 @@ impl LLMClient for OpenAICompatibleClient {
             "max_tokens": self.config.max_tokens,
             "stream": false,
         });
+        self.apply_nvidia_thinking_default(&mut body);
         self.merge_profile_extra_body(&mut body);
         self.send(body).await
     }
@@ -850,6 +1110,7 @@ impl LLMClient for OpenAICompatibleClient {
             // текстом. "auto" — стандартное значение OpenAI.
             body["tool_choice"] = serde_json::json!("auto");
         }
+        self.apply_nvidia_thinking_default(&mut body);
         self.merge_profile_extra_body(&mut body);
         self.send(body).await
     }
@@ -877,15 +1138,11 @@ impl LLMClient for OpenAICompatibleClient {
             body["tools"] = serde_json::json!(tools);
             body["tool_choice"] = serde_json::json!("auto");
         }
+        self.apply_nvidia_thinking_default(&mut body);
         self.merge_profile_extra_body(&mut body);
 
-        let mut req = self.client.post(self.endpoint()).json(&body).header("Accept", "text/event-stream");
-        if let Some(k) = &self.config.api_key {
-            if !k.is_empty() {
-                req = req.bearer_auth(k);
-            }
-        }
-        req = self.apply_profile_headers(req);
+        let client = self.http_client().await?;
+        let mut req = self.build_request(client, &body).header("Accept", "text/event-stream");
         if self.config.provider == LLMProvider::OpenRouter {
             // Рекомендации OpenRouter для атрибуции приложений.
             req = req.header("HTTP-Referer", "https://github.com/hephaestus-agent")
@@ -902,6 +1159,7 @@ impl LLMClient for OpenAICompatibleClient {
         let mut stream = resp.bytes_stream();
         let mut buf = String::new();
         let mut text_all = String::new();
+        let mut reasoning_all = String::new();
         let mut stop_reason = String::from("stop");
         let mut model = self.config.model.clone();
         let mut usage: HashMap<String, u64> = HashMap::new();
@@ -941,6 +1199,13 @@ impl LLMClient for OpenAICompatibleClient {
                         on_text(t.to_string());
                     }
                 }
+                if let Some(r) = delta
+                    .get("reasoning_content")
+                    .or_else(|| delta.get("reasoning"))
+                    .and_then(|c| c.as_str())
+                {
+                    reasoning_all.push_str(r);
+                }
                 if let Some(calls) = delta.get("tool_calls").and_then(|c| c.as_array()) {
                     for c in calls {
                         let idx = c.get("index").and_then(|i| i.as_i64()).unwrap_or(0);
@@ -950,6 +1215,18 @@ impl LLMClient for OpenAICompatibleClient {
                         if let Some(a) = c.pointer("/function/arguments").and_then(|a| a.as_str()) { e.2.push_str(a); }
                     }
                 }
+            }
+        }
+
+        // Пустой content при непустом reasoning_content (Nemotron с
+        // включённым thinking): отдаём последнюю строку рассуждения.
+        if text_all.trim().is_empty() && !reasoning_all.trim().is_empty() {
+            if let Some(line) = fallback_reasoning_line(&reasoning_all) {
+                crate::logging_system::warning(
+                    "[llm] пустой content в стриме — беру последнюю строку reasoning_content",
+                );
+                text_all = line.clone();
+                on_text(line);
             }
         }
 
@@ -1057,7 +1334,28 @@ impl AnthropicClient {
                 }
                 "user" => {
                     flush_results(&mut out, &mut acc);
-                    out.push(json!({"role": "user", "content": msg.content}));
+                    if msg.images.is_empty() {
+                        out.push(json!({"role": "user", "content": msg.content}));
+                    } else {
+                        // Anthropic не принимает data URL: image — отдельный
+                        // блок с media_type + чистым base64.
+                        let mut blocks: Vec<Value> = Vec::new();
+                        if !msg.content.is_empty() {
+                            blocks.push(json!({"type": "text", "text": msg.content}));
+                        }
+                        for img in &msg.images {
+                            let (mime, data) = split_image_data(img);
+                            blocks.push(json!({
+                                "type": "image",
+                                "source": {
+                                    "type": "base64",
+                                    "media_type": mime,
+                                    "data": data,
+                                },
+                            }));
+                        }
+                        out.push(json!({"role": "user", "content": blocks}));
+                    }
                 }
                 _ => {} // system уходит отдельным полем
             }
@@ -1259,5 +1557,128 @@ impl LLMClient for AnthropicClient {
             model: self.config.model.clone(),
             tool_use_blocks,
         })
+    }
+}
+
+#[cfg(test)]
+mod image_serialization_tests {
+    use super::*;
+
+    fn cfg() -> LLMConfig {
+        LLMConfig {
+            provider: LLMProvider::OpenAI,
+            model: "test".into(),
+            api_key: None,
+            base_url: None,
+            temperature: 0.0,
+            max_tokens: 64,
+            stream: false,
+            extra_headers: HashMap::new(),
+            extra_body: None,
+        }
+    }
+
+    fn data_url() -> String {
+        "data:image/png;base64,QUJD".to_string()
+    }
+
+    #[test]
+    fn ollama_receives_raw_base64() {
+        let msgs = vec![LLMMessage::user_with_images(
+            "что на фото?".into(),
+            vec![data_url()],
+        )];
+        let out = OllamaClient::build_ollama_messages(&msgs, None);
+        assert_eq!(out[0]["role"], "user");
+        assert_eq!(out[0]["images"][0], "QUJD");
+        assert_eq!(out[0]["content"], "что на фото?");
+    }
+
+    #[test]
+    fn openai_receives_image_url_parts() {
+        let client = OpenAICompatibleClient::new(cfg());
+        let msgs = vec![LLMMessage::user_with_images(
+            "что на фото?".into(),
+            vec![data_url()],
+        )];
+        let out = client.build_messages(&msgs, None);
+        let content = out[0]["content"].as_array().expect("content array");
+        assert_eq!(content[0]["type"], "text");
+        assert_eq!(content[1]["type"], "image_url");
+        assert_eq!(content[1]["image_url"]["url"], data_url());
+    }
+
+    #[test]
+    fn anthropic_receives_base64_image_block() {
+        let msgs = vec![LLMMessage::user_with_images(
+            "что на фото?".into(),
+            vec![data_url()],
+        )];
+        let out = AnthropicClient::build_messages(&msgs);
+        let content = out[0]["content"].as_array().expect("content array");
+        assert_eq!(content[0]["type"], "text");
+        assert_eq!(content[1]["type"], "image");
+        assert_eq!(content[1]["source"]["media_type"], "image/png");
+        assert_eq!(content[1]["source"]["data"], "QUJD");
+    }
+
+    #[test]
+    fn plain_messages_stay_strings() {
+        let client = OpenAICompatibleClient::new(cfg());
+        let out = client.build_messages(&[LLMMessage::user("привет".into())], None);
+        assert_eq!(out[0]["content"], "привет");
+    }
+
+    fn nvidia_cfg() -> LLMConfig {
+        LLMConfig {
+            provider: LLMProvider::Nvidia,
+            model: NVIDIA_DEFAULT_MODEL.into(),
+            api_key: None,
+            base_url: Some(NVIDIA_RELAY_URL.into()),
+            temperature: 0.2,
+            max_tokens: 512,
+            stream: false,
+            extra_headers: HashMap::new(),
+            extra_body: None,
+        }
+    }
+
+    #[test]
+    fn workers_dev_host_is_detected() {
+        let host = reqwest::Url::parse(NVIDIA_RELAY_URL).unwrap();
+        assert!(is_workers_dev_host(host.host_str().unwrap()));
+        assert!(!is_workers_dev_host("integrate.api.nvidia.com"));
+    }
+
+    #[test]
+    fn nvidia_relay_disables_thinking_by_default() {
+        let mut client_cfg = nvidia_cfg();
+        client_cfg.extra_body = None;
+        let client = OpenAICompatibleClient::new(client_cfg);
+        let mut body = serde_json::json!({"model": NVIDIA_DEFAULT_MODEL});
+        client.apply_nvidia_thinking_default(&mut body);
+        assert_eq!(body["chat_template_kwargs"]["enable_thinking"], false);
+    }
+
+    #[test]
+    fn extra_body_can_override_thinking_flag() {
+        let mut cfg = nvidia_cfg();
+        cfg.extra_body = Some(serde_json::json!({
+            "chat_template_kwargs": {"enable_thinking": true}
+        }));
+        let client = OpenAICompatibleClient::new(cfg);
+        let mut body = serde_json::json!({"model": NVIDIA_DEFAULT_MODEL});
+        client.apply_nvidia_thinking_default(&mut body);
+        client.merge_profile_extra_body(&mut body);
+        assert_eq!(body["chat_template_kwargs"]["enable_thinking"], true);
+    }
+
+    #[test]
+    fn reasoning_fallback_returns_last_nonempty_line() {
+        assert_eq!(
+            fallback_reasoning_line("шаг 1\n\nшаг 2\n  итог  \n"),
+            Some("итог".to_string())
+        );
+        assert_eq!(fallback_reasoning_line("   \n"), None);
     }
 }

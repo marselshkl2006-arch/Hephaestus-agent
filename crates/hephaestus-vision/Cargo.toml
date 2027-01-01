@@ -1,0 +1,20 @@
+[package]
+name = "hephaestus-vision"
+version = "0.1.0"
+edition = "2021"
+description = "Захват камеры и экрана для Гефеста: кадр → PNG → data URL для мультимодальных LLM"
+license = "MIT"
+
+[dependencies]
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+base64 = "0.22"
+thiserror = "1.0"
+# 0.4.x собирается без pipewire (в отличие от 0.9.x), поддерживает
+# X11, Wayland (GNOME/portal), Windows и macOS.
+xcap = "0.4.1"
+
+# Камера на Windows — Media Foundation через nokhwa. На Linux намеренно
+# НЕ тянем nokhwa: v4l2-sys-mit требует bindgen/libclang и ломает сборку
+# на машинах без libclang. Там используется ffmpeg/V4L2 (см. camera.rs).
+[target.'cfg(target_os = "windows")'.dependencies]
+nokhwa = { version = "0.10.11", features = ["input-msmf", "decoding"] }

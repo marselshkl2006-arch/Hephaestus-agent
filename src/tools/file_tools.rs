@@ -162,6 +162,7 @@ pub struct FileReadTool {
 }
 
 impl FileReadTool {
+    #[allow(dead_code)] // блок B: используется тестом file_read_pagination
     pub fn new(workdir: WorkDir) -> Self {
         Self {
             max_file_size: 10 * 1024 * 1024,
@@ -457,6 +458,7 @@ pub struct FileEditTool {
 }
 
 impl FileEditTool {
+    #[allow(dead_code)] // блок B: симметричный конструктор, пока без вызова
     pub fn new(workdir: WorkDir) -> Self {
         Self {
             workdir,
