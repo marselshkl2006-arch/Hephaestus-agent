@@ -132,9 +132,11 @@ mod recovery_integration {
 mod doom_loop_integration {
     use crate::tool_guard::{DoomLoopDetector, DOOM_LOOP_LIMIT};
 
-    /// Сквозной сценарий: LLM в одном ходе вызвала `bash` с теми же
-    /// аргументами 4 раза — первые 3 выполняются, 4-й блокируется с
-    /// объяснением, и после ДРУГОГО вызова счётчик сбрасывается.
+    /// Сквозной сценарий: LLM в одном ходе вызывает `bash` с теми же
+    /// аргументами — до `DOOM_LOOP_LIMIT` раз выполняется, дальше
+    /// блокируется с объяснением. Идентичный повтор НЕ разблокируется
+    /// другим вызовом в том же ходе (иначе цикл «A, B, A, B, ...»
+    /// обходил бы защиту); новые аргументы/другой инструмент проходят.
     #[test]
     fn identical_calls_block_then_reset() {
         let mut d = DoomLoopDetector::new();
@@ -146,9 +148,13 @@ mod doom_loop_integration {
         let err = d.check("bash", &args).unwrap_err();
         assert!(err.contains("cargo build") || err.contains("зацикливан"), "объяснение для модели: {err}");
 
-        // Модель сменила подход — счётчик не блокирует новые вызовы.
+        // Модель сменила подход — новые аргументы проходят.
         assert!(d.check("bash", &serde_json::json!({"command": "cargo build --release"})).is_ok());
-        assert!(d.check("bash", &args).is_ok());
+        // Но возврат к уже использованному вызову в том же ходе по-прежнему блокируется.
+        let err2 = d.check("bash", &args).unwrap_err();
+        assert!(err2.contains("зацикливан"), "повтор в том же ходе должен блокироваться: {err2}");
+        // Другой инструмент не затронут.
+        assert!(d.check("file_read", &serde_json::json!({"file_path": "x"})).is_ok());
     }
 }
 

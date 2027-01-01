@@ -185,10 +185,18 @@ async fn cron_create_list_delete() {
 async fn git_accepts_command_with_args() {
     // Регрессия: "status --short" раньше не распознавался (Unknown git command).
     let _env = crate::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    // git-обёртка по умолчанию скрыта как «раздувающий контекст» инструмент;
+    // включаем её на время теста через HEPHAESTUS_ALL_TOOLS=1.
+    let prev_all = std::env::var("HEPHAESTUS_ALL_TOOLS").ok();
+    std::env::set_var("HEPHAESTUS_ALL_TOOLS", "1");
     let (reg, _home) = registry_with_all();
     // git требует репозиторий в workdir — создаём через bash.
     call(&reg, "bash", serde_json::json!({"command": "git init -q ."})).await;
     let r = call(&reg, "git", serde_json::json!({"command": "status --short"})).await;
+    match prev_all {
+        Some(v) => std::env::set_var("HEPHAESTUS_ALL_TOOLS", v),
+        None => std::env::remove_var("HEPHAESTUS_ALL_TOOLS"),
+    }
     assert!(r.success, "git status --short должен работать: {}", r.error.unwrap_or_default());
 }
 
