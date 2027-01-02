@@ -40,6 +40,7 @@ python3 bench/cu/run_bench.py summary       # сводка по results/*.json
 | `simple_zenity_entry` | Zenity `--entry` с предзаполненным `OLD-000`: заменить на `NEW-777` (Ctrl+A) и подтвердить | файл, который пишет zenity |
 | `simple_clipboard_set` | Zenity-форма: записать `Set-2027!` в буфер через `clipboard_set`, вставить Ctrl+V, OK | файл, который пишет zenity |
 | `simple_window_focus` | Два диалога «Форма А» (активна) и «Форма Б»: сфокусировать «Форму Б» через `window_focus`, заполнить и закрыть её, не тронув «Форму А» | результат «Формы Б» + «Форма А» пуста и открыта |
+| `simple_zenity_list` | Zenity `--list --radiolist`: выбрать в списке строку «Зелёный» (строки списка видны только в OCR) и нажать «ОК» | файл, который пишет zenity |
 
 Промпты — `tasks/*.md`; для Blender они содержат проверенные координаты окна
 2880×1800 (playbook). Условия прогона: `lib/run_task.sh` включает английскую
@@ -97,5 +98,13 @@ python3 bench/cu/run_bench.py summary       # сводка по results/*.json
 - `simple_window_focus`: ok=True, 19.9 с, 5 вызовов, 0 ошибок, 6/6 шагов;
   фокус переведён с активной «Формы А» на «Форму Б», заполнена и закрыта
   только «Форма Б», «Форма А» осталась открытой и пустой.
+- `simple_zenity_list`: ok=True, 22.2 с, 3 вызова, 0 ошибок, 4/4 шага;
+  `computer_observe` отдал кнопки AT-SPI и строки списка только через OCR
+  (`Зелёный center=(1236,1026)`), батч кликнул строку и «ОК»,
+  `wait_for_change` сработал («экран изменился на 41.91% пикселей за
+  1309 мс»). Первый прогон был 62.4 с/15 вызовов/3 ошибки (модель после
+  закрытия диалога звала `window_focus`/`computer_observe` на qterminal и
+  повторяла батч); в промпт добавлено «окна нет в window_list — не зови
+  window_focus/observe/screen_capture/bash и не повторяй батч».
 
 Метрики надёжности будут накапливаться в `results/history.jsonl`.

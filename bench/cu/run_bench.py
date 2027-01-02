@@ -244,6 +244,9 @@ FORM_B_TITLE = "Форма Б"
 FORM_A_OUT = Path("/tmp/opencode/bench/form_a.txt")
 FORM_B_OUT = Path("/tmp/opencode/bench/form_b.txt")
 FOCUS_EXPECTED = "Second 42"
+LIST_TITLE = "Выбор цвета"
+LIST_OUT = Path("/tmp/opencode/bench/list_out.txt")
+LIST_EXPECTED = "Зелёный"
 
 
 def check_featherpad():
@@ -567,6 +570,36 @@ class WindowFocusTask(Task):
         kill_pattern(r"zenity --")
 
 
+class ZenityListTask(Task):
+    """Zenity --list --radiolist: выбрать строку в списке и нажать ОК."""
+
+    name = "simple_zenity_list"
+    title = "Zenity: выбрать строку в списке (radiolist) и нажать ОК"
+    prompt = "simple_zenity_list.md"
+    expect_window = LIST_TITLE
+    app = "zenity"
+
+    def setup(self) -> bool:
+        kill_pattern(r"zenity --")
+        LIST_OUT.parent.mkdir(parents=True, exist_ok=True)
+        if LIST_OUT.exists():
+            LIST_OUT.unlink()
+        cmd = (
+            f"exec zenity --list --radiolist --title='{LIST_TITLE}' --text='Выберите цвет' "
+            "--column='Выбор' --column='Цвет' "
+            "TRUE 'Красный' FALSE 'Синий' FALSE 'Зелёный' "
+            f"--print-column=2 --separator='|' > '{LIST_OUT}' 2>/dev/null"
+        )
+        launch_bg(["bash", "-c", cmd], "simple_zenity_list_app.log")
+        return activate_window(self.expect_window)
+
+    def check(self):
+        return check_text_value(LIST_OUT, LIST_EXPECTED)
+
+    def cleanup(self):
+        kill_pattern(r"zenity --")
+
+
 TASKS = {
     t.name: t
     for t in [
@@ -580,6 +613,7 @@ TASKS = {
         ZenityEntryTask(),
         ClipboardSetTask(),
         WindowFocusTask(),
+        ZenityListTask(),
     ]
 }
 

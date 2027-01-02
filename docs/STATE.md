@@ -89,9 +89,9 @@ Telegram-токен в сети не проходит (`api.telegram.org` нед
 ### Как устроен замеренный прогон
 
 Скрипты стенда лежат в репозитории: `bench/cu/` (см. `bench/cu/README.md`).
-Задачи: B (Array + Subdivision + материал + ключевые кадры в Blender) и C
-(Array + красный материал), плюс 8 простых задач в обычных приложениях
-(zenity-формы/entry, Featherpad, `computer_observe`, `wait_for_change`/
+Задачи (11): B (Array + Subdivision + материал + ключевые кадры в Blender) и C
+(Array + красный материал), плюс 9 простых задач в обычных приложениях
+(zenity-формы/entry/список, Featherpad, `computer_observe`, `wait_for_change`/
 `wait_for_idle`, `clipboard_get`/`set`, `app_launch`, `window_focus`).
 Результат каждой задачи проверяется headless (файл Blender через `bpy`,
 содержимое файла текстового редактора и т.п.), а не со слов модели.
@@ -138,8 +138,8 @@ Telegram-токен в сети не проходит (`api.telegram.org` нед
 - `src/*.bak*` и `WIRING.diff` остаются на диске и игнорируются git (`*.bak*`);
   после стабилизации их можно перенести в архив вне репо.
 - `STATUS_RU.md` (август) устарел; актуальная сводка — этот файл.
-- Следующие шаги CU v2: живая проверка `wait_for_idle` и clipboard/app_launch
-  уже пройдена (`simple_clipboard_idle`, `simple_clipboard_set`,
-  `simple_app_launch`, `simple_window_focus`); дальше — замкнутый цикл
-  see→act→diff→verify, playbook'и/навыки, расширение benchmark'а до 15–20
-  задач (сейчас 10).
+- Следующие шаги CU v2: живая проверка `wait_for_idle`, clipboard/app_launch,
+  `window_focus` и zenity-списка уже пройдена (`simple_clipboard_idle`,
+  `simple_clipboard_set`, `simple_app_launch`, `simple_window_focus`,
+  `simple_zenity_list`); дальше — замкнутый цикл see→act→diff→verify,
+  playbook'и/навыки, расширение benchmark'а до 15–20 задач (сейчас 11).
