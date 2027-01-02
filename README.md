@@ -114,13 +114,14 @@ cargo build --release --target x86_64-pc-windows-gnu   # нужен mingw-w64
 | `camera_capture` | один кадр с камеры | `index` (0), `max_width` |
 | `screen_list` | список мониторов | — |
 | `screen_capture` | снимок экрана | `monitor`, `max_width` (0 = нативно), `format` (`png` по умолчанию / `jpeg`), `quality` (85, для jpeg), `region` `{x,y,width,height}` |
+| `computer_observe` | структурированная карта экрана (AT-SPI + OCR + set-of-marks, без VL) | `max_marks` (60), `ocr` (true), `atspi` (true), `annotate` (false — сохранить PNG с рамками) |
 | `computer_info` | размер экрана и курсор | — |
 | `mouse_move` | переместить курсор | `x`, `y` |
 | `mouse_click` | клик(и) | `button`, `count`, `x`, `y` |
 | `mouse_scroll` | прокрутка | `amount` (±50), `horizontal` |
 | `type_text` | ввод текста | `text` |
 | `press_keys` | горячие клавиши | `keys` (массив или `ctrl+shift+t`) |
-| `computer_batch` | детерминированный батч действий за один вызов | `steps` (`click`/`move`/`press`/`type`/`scroll`/`wait`/`focus`), `expect_window`, `focus_first`, `keep_focus`, `delay_ms` |
+| `computer_batch` | детерминированный батч действий за один вызов | `steps` (`click`/`move`/`press`/`type`/`scroll`/`wait`/`wait_for_change`/`wait_for_idle`/`focus`), `expect_window`, `focus_first`, `keep_focus`, `delay_ms` |
 | `window_list` | активное окно и список окон (id, класс, заголовок) | — |
 | `window_focus` | сфокусировать окно по подстроке заголовка/класса | `title` |
 
@@ -129,12 +130,29 @@ cargo build --release --target x86_64-pc-windows-gnu   # нужен mingw-w64
 
 ### Надёжность computer use
 
+- **`computer_observe`** — Observation v2: за один вызов отдаёт основной
+  (текстовой) модели активное окно, курсор и единые метки set-of-marks:
+  элементы AT-SPI (`a1…`: роль, имя, значение, действия, `center=(x,y)`) и
+  строки OCR (`t1…`). Координаты — в пикселях полного снимка, готовы для
+  `computer_batch`; VL-сайдкар не задействуется. Для GTK-окон с
+  оконно-относительными координатами AT-SPI позиция окна берётся из
+  `kdotool`, а сами координаты GTK4-элементов калибруются по OCR-строкам
+  (подписи кнопок/меток → фактические пиксели, сдвиг по группе родителя);
+  `annotate: true` сохраняет PNG с рамками меток.
+- **`wait_for_change` / `wait_for_idle`** в `computer_batch`: ожидание
+  изменения экрана после действия (клик → `wait_for_change`, порог
+  `min_change_percent` 0.2%) и ожидание стабилизации картинки (загрузка
+  приложения → `wait_for_idle`, `stable_ms` 400 мс). Сравнение — по
+  уменьшенному RGBA-кадру 960 px без кодирования в PNG; таймаут —
+  ошибка с диагностикой (какая доля пикселей изменилась).
 - **`computer_batch`** валидирует ВСЕ шаги до выполнения: опечатка в любом
   шаге — не выполняется ни одно действие. Шаги идут строго по порядку, при
   первой ошибке батч останавливается и возвращает журнал по каждому шагу.
   `expect_window` (подстрока заголовка/класса) обязывает нужное окно быть
   активным ещё до старта; `keep_focus` (по умолчанию `true` при
-  `expect_window`) проверяет активное окно перед каждым шагом;
+  `expect_window`) проверяет активное окно перед каждым шагом, кроме
+  wait-шагов (`wait`/`wait_for_change`/`wait_for_idle` не шлют ввод и
+  выполняются, даже если предыдущий шаг штатно закрыл окно);
   `focus_first: true` сфокусирует это окно. Одно разрешение на весь батч.
 - **Окна на KDE Wayland**: `xdotool`/`wmctrl` не видят Wayland-окна
   Chrome/терминала. `window_list`/`window_focus` и проверки фокуса в

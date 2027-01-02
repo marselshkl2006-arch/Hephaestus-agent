@@ -6,13 +6,40 @@
 use std::io::Write;
 
 /// Слово/токен, распознанный OCR. `x`,`y` — центр в пикселях полного снимка
-/// (со смещением области, если снимали region).
+/// (со смещением области, если снимали region); `left/top/width/height` —
+/// рамка слова в тех же координатах (для set-of-marks/bbox).
 #[derive(Debug, Clone, PartialEq)]
 pub struct OcrWord {
     pub text: String,
     pub x: i32,
     pub y: i32,
     pub conf: f32,
+    pub left: i32,
+    pub top: i32,
+    pub width: i32,
+    pub height: i32,
+    /// Координаты в TSV tesseract (block/paragraph/line) — для группировки.
+    pub block: u32,
+    pub par: u32,
+    pub line: u32,
+}
+
+/// Строка (или визуальный фрагмент строки) OCR: склеенный текст и общая
+/// рамка в пикселях полного снимка.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OcrLine {
+    pub text: String,
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+    pub conf: f32,
+}
+
+impl OcrLine {
+    pub fn center(&self) -> (i32, i32) {
+        (self.x + self.width / 2, self.y + self.height / 2)
+    }
 }
 
 /// Смещение области из текстового вывода screen_capture:
@@ -93,6 +120,9 @@ pub fn parse_tsv(tsv: &str, offset: (i32, i32), max_words: usize) -> Vec<OcrWord
         ) else {
             continue;
         };
+        let block = cols[2].parse::<u32>().unwrap_or(0);
+        let par = cols[3].parse::<u32>().unwrap_or(0);
+        let line = cols[4].parse::<u32>().unwrap_or(0);
         if conf < 50.0 || width < 4 || height < 4 {
             continue;
         }
@@ -109,6 +139,13 @@ pub fn parse_tsv(tsv: &str, offset: (i32, i32), max_words: usize) -> Vec<OcrWord
             x: offset.0 + left + width / 2,
             y: offset.1 + top + height / 2,
             conf,
+            left: offset.0 + left,
+            top: offset.1 + top,
+            width,
+            height,
+            block,
+            par,
+            line,
         });
     }
     if words.len() > max_words {
@@ -149,6 +186,76 @@ pub fn format_words(words: &[OcrWord]) -> String {
     out
 }
 
+/// Сгруппировать слова OCR в визуальные строки/фрагменты с bbox (в
+/// пикселях полного снимка). Слова на одной высоте (|Δy| ≤ 12 px)
+/// объединяются в строку и режутся на отдельные метки, если горизонтальный
+/// разрыв больше `max(90, 4·медианная_высота)` пикселей: соседние слова
+/// «Location X 1.500» — одна метка, далёкие колонки UI — разные.
+pub fn group_lines(words: &[OcrWord]) -> Vec<OcrLine> {
+    fn flush(cur: &mut Vec<&OcrWord>, out: &mut Vec<OcrLine>) {
+        if cur.is_empty() {
+            return;
+        }
+        let min_x = cur.iter().map(|w| w.left).min().unwrap_or(0);
+        let min_y = cur.iter().map(|w| w.top).min().unwrap_or(0);
+        let max_x = cur.iter().map(|w| w.left + w.width).max().unwrap_or(0);
+        let max_y = cur.iter().map(|w| w.top + w.height).max().unwrap_or(0);
+        let text = cur
+            .iter()
+            .map(|w| w.text.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let conf = cur.iter().map(|w| w.conf).sum::<f32>() / cur.len() as f32;
+        out.push(OcrLine {
+            text,
+            x: min_x,
+            y: min_y,
+            width: (max_x - min_x).max(1),
+            height: (max_y - min_y).max(1),
+            conf,
+        });
+        cur.clear();
+    }
+
+    if words.is_empty() {
+        return Vec::new();
+    }
+    let mut ws: Vec<&OcrWord> = words.iter().collect();
+    ws.sort_by_key(|w| (w.y, w.left));
+
+    let mut rows: Vec<Vec<&OcrWord>> = Vec::new();
+    for w in ws {
+        if let Some(last) = rows.last_mut() {
+            if (w.y - last[0].y).abs() <= 12 {
+                last.push(w);
+                continue;
+            }
+        }
+        rows.push(vec![w]);
+    }
+
+    let mut out = Vec::new();
+    for mut row in rows {
+        row.sort_by_key(|w| w.left);
+        let mut heights: Vec<i32> = row.iter().map(|w| w.height.max(1)).collect();
+        heights.sort_unstable();
+        let med_h = heights[heights.len() / 2].max(8) as f64;
+        let gap_limit = (med_h * 4.0).max(90.0) as i32;
+        let mut cur: Vec<&OcrWord> = Vec::new();
+        let mut last_right = i32::MIN;
+        for w in row {
+            if !cur.is_empty() && (w.left - last_right) > gap_limit {
+                flush(&mut cur, &mut out);
+            }
+            last_right = last_right.max(w.left + w.width);
+            cur.push(w);
+        }
+        flush(&mut cur, &mut out);
+    }
+    out.sort_by_key(|l| (l.y, l.x));
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -185,5 +292,43 @@ mod tests {
         let text = format_words(&words);
         assert!(text.contains("Положение(1130,510)"), "{text}");
         assert!(text.contains("0m(1235,511)"), "{text}");
+    }
+
+    fn word(text: &str, left: i32, top: i32, w: i32, h: i32) -> OcrWord {
+        let (block, par, line) = (1, 1, 1);
+        OcrWord {
+            text: text.to_string(),
+            x: left + w / 2,
+            y: top + h / 2,
+            conf: 90.0,
+            left,
+            top,
+            width: w,
+            height: h,
+            block,
+            par,
+            line,
+        }
+    }
+
+    #[test]
+    fn groups_words_into_lines_and_splits_far_columns() {
+        let words = vec![
+            word("Location", 200, 640, 100, 25),
+            word("X", 310, 640, 16, 25),
+            word("1.500", 340, 640, 60, 25),
+            word("Cube", 600, 642, 50, 25),   // далёкая колонка — отдельная метка
+            word("Scale", 200, 690, 60, 25),  // следующая строка
+        ];
+        let lines = group_lines(&words);
+        assert_eq!(lines.len(), 3, "{lines:?}");
+        assert_eq!(lines[0].text, "Location X 1.500");
+        assert_eq!((lines[0].x, lines[0].y), (200, 640));
+        assert_eq!((lines[0].width, lines[0].height), (200, 25));
+        assert_eq!(lines[0].center(), (300, 652));
+        assert_eq!(lines[1].text, "Cube");
+        assert_eq!((lines[1].x, lines[1].y), (600, 642));
+        assert_eq!(lines[2].text, "Scale");
+        assert!(group_lines(&[]).is_empty());
     }
 }

@@ -443,10 +443,24 @@ fn parse_key_list(keys: &[String]) -> Result<Vec<Key>, ComputerError> {
     keys.iter().map(|k| parse_key(k)).collect()
 }
 
+/// Порядок аккорда: модификаторы нажимаются первыми, даже если модель
+/// перечислила их после клавиши (`["a","Control"]` → `Control+a`, иначе
+/// в текст успевает вставиться лишняя «a»).
+fn modifiers_first(keys: &mut [Key]) {
+    keys.sort_by_key(|k| {
+        if matches!(k, Key::Control | Key::Shift | Key::Alt | Key::Meta) {
+            0
+        } else {
+            1
+        }
+    });
+}
+
 /// Нажать комбинацию клавиш (chord): `["ctrl","shift","t"]`.
-/// Клавиши нажимаются по порядку и отпускаются в обратном.
+/// Модификаторы нажимаются первыми, клавиши отпускаются в обратном.
 pub fn press_keys(keys: &[String]) -> Result<(), ComputerError> {
-    let parsed = parse_key_list(keys)?;
+    let mut parsed = parse_key_list(keys)?;
+    modifiers_first(&mut parsed);
 
     let mut enigo = enigo()?;
     for key in &parsed {
@@ -543,6 +557,16 @@ mod tests {
         assert_eq!(parse_key("f5").unwrap(), Key::F5);
         assert_eq!(parse_key("a").unwrap(), Key::Unicode('a'));
         assert_eq!(parse_key("я").unwrap(), Key::Unicode('я'));
+    }
+
+    #[test]
+    fn chord_modifiers_are_ordered_first() {
+        let mut keys = vec![Key::Unicode('a'), Key::Control];
+        modifiers_first(&mut keys);
+        assert_eq!(keys, vec![Key::Control, Key::Unicode('a')]);
+        let mut keys = vec![Key::Unicode('s'), Key::Shift, Key::Control];
+        modifiers_first(&mut keys);
+        assert_eq!(keys, vec![Key::Shift, Key::Control, Key::Unicode('s')]);
     }
 
     #[test]

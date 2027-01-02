@@ -207,6 +207,53 @@ pub fn active_window() -> Result<WindowInfo, String> {
     Ok(WindowInfo { id, class, title })
 }
 
+/// Геометрия окна в логической сетке KDE по его id (kdotool
+/// getwindowgeometry): `(x, y, width, height)`. None — если kdotool
+/// недоступен или вывод не разобрался.
+pub fn window_geometry_logical(id: &str) -> Option<(f64, f64, f64, f64)> {
+    if kdotool_path().is_none() {
+        return None;
+    }
+    let out = run_kdotool(&["getwindowgeometry", id]).ok()?;
+    let mut x = None;
+    let mut y = None;
+    let mut w = None;
+    let mut h = None;
+    for line in out.lines() {
+        let line = line.trim();
+        if let Some(rest) = line.strip_prefix("Position:") {
+            let mut parts = rest.split(',');
+            x = parts.next().and_then(|s| s.trim().parse::<f64>().ok());
+            y = parts.next().and_then(|s| s.trim().parse::<f64>().ok());
+        } else if let Some(rest) = line.strip_prefix("Geometry:") {
+            let mut parts = rest.trim().split('x');
+            w = parts.next().and_then(|s| s.trim().parse::<f64>().ok());
+            h = parts.next().and_then(|s| s.trim().parse::<f64>().ok());
+        }
+    }
+    Some((x?, y?, w?, h?))
+}
+
+/// Логическая сетка активного экрана по KWin (`workspace.activeScreen`),
+/// например 1800×1125 при физических 2880×1800 и масштабе 1.6. xcap в
+/// `list_monitors` на KDE/Wayland отдаёт неточные 1807×1129, из-за чего
+/// плывут и пересчёт координат ввода, и привязка AT-SPI/OCR к снимку.
+pub fn logical_screen_grid() -> Option<(f64, f64)> {
+    if kdotool_path().is_none() {
+        return None;
+    }
+    let js = "let s = workspace.activeScreen; \
+              if (s && s.geometry) { \
+                  output_result(s.geometry.width + \"x\" + s.geometry.height); \
+              }";
+    let out = run_kdotool(&["kwinscript", "--inline", js]).ok()?;
+    let line = out.lines().rev().find(|l| l.contains('x'))?.trim();
+    let mut parts = line.split('x');
+    let w = parts.next()?.trim().parse::<f64>().ok()?;
+    let h = parts.next()?.trim().parse::<f64>().ok()?;
+    (w > 0.0 && h > 0.0).then_some((w, h))
+}
+
 /// Позиция курсора в логической сетке рабочего стола (kdotool/KWin).
 pub fn cursor_location_logical() -> Option<(i32, i32)> {
     if kdotool_path().is_none() {

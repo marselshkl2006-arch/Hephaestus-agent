@@ -11,7 +11,7 @@
 //! (`screen_capture`), потом действовать, потом проверить результат.
 
 use std::sync::{Arc, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use serde_json::Value;
@@ -87,9 +87,14 @@ fn native_snapshot_grid() -> Result<(u32, u32), String> {
 }
 
 /// Логическая сетка монитора (то, что принимает enigo на KDE/Wayland).
-fn logical_monitor_grid(info: &hephaestus_computer::ComputerInfo) -> (f64, f64) {
+pub(crate) fn logical_monitor_grid(info: &hephaestus_computer::ComputerInfo) -> (f64, f64) {
     static LOGICAL: OnceLock<Option<(u32, u32)>> = OnceLock::new();
-    let from_xcap = *LOGICAL.get_or_init(|| {
+    // KWin знает точную логическую сетку (1800×1125 при scale 1.6);
+    // xcap на KDE/Wayland врёт на несколько пикселей (1807×1129).
+    let from_kwin = *LOGICAL.get_or_init(|| {
+        if let Some((w, h)) = window_tools::logical_screen_grid() {
+            return Some((w.round() as u32, h.round() as u32));
+        }
         hephaestus_vision::screen::list_monitors()
             .ok()
             .and_then(|ms| {
@@ -100,7 +105,7 @@ fn logical_monitor_grid(info: &hephaestus_computer::ComputerInfo) -> (f64, f64) 
             })
             .filter(|(w, h)| *w > 0 && *h > 0)
     });
-    match from_xcap {
+    match from_kwin {
         Some((w, h)) => (w as f64, h as f64),
         None => (info.screen_width as f64, info.screen_height as f64),
     }
@@ -653,6 +658,15 @@ enum BatchAction {
     Wait {
         ms: u64,
     },
+    WaitForChange {
+        timeout_ms: u64,
+        min_change_percent: f64,
+    },
+    WaitForIdle {
+        timeout_ms: u64,
+        stable_ms: u64,
+        tolerance_percent: f64,
+    },
     Focus {
         title: String,
     },
@@ -711,6 +725,19 @@ impl BatchAction {
                 }
             }
             Self::Wait { ms } => format!("пауза {ms} мс"),
+            Self::WaitForChange {
+                timeout_ms,
+                min_change_percent,
+            } => format!(
+                "ждать изменения экрана до {timeout_ms} мс (≥{min_change_percent}% пикселей)"
+            ),
+            Self::WaitForIdle {
+                timeout_ms,
+                stable_ms,
+                tolerance_percent,
+            } => format!(
+                "ждать стабилизации экрана до {timeout_ms} мс (стабильно {stable_ms} мс, допуск {tolerance_percent}%)"
+            ),
             Self::Focus { title } => format!("фокус на окно «{title}»"),
         }
     }
@@ -762,9 +789,13 @@ fn parse_keys_field(
     action: &str,
 ) -> Result<Vec<String>, String> {
     let keys: Vec<String> = match step.get("keys") {
+        // Массив может содержать как отдельные клавиши ["ctrl","a"], так и
+        // готовые аккорды ["ctrl+a"] — модель часто пишет второе.
         Some(Value::Array(items)) => items
             .iter()
-            .filter_map(|v| v.as_str().map(|s| s.trim().to_string()))
+            .filter_map(|v| v.as_str())
+            .flat_map(|s| s.split('+'))
+            .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
             .collect(),
         Some(Value::String(s)) => s
@@ -951,6 +982,108 @@ fn parse_action(n: usize, step: &serde_json::Map<String, Value>) -> Result<Batch
             }
             Ok(BatchAction::Wait { ms })
         }
+        "wait_for_change" => {
+            let timeout_ms = match step.get("timeout_ms") {
+                None | Some(Value::Null) => 3000,
+                Some(v) => {
+                    let t = v.as_u64().ok_or_else(|| {
+                        step_err(n, "wait_for_change: timeout_ms должен быть целым 100–15000")
+                    })?;
+                    if !(100..=15_000).contains(&t) {
+                        return Err(step_err(
+                            n,
+                            "wait_for_change: timeout_ms должен быть от 100 до 15000",
+                        ));
+                    }
+                    t
+                }
+            };
+            let min_change_percent = match step.get("min_change_percent") {
+                None | Some(Value::Null) => 0.2,
+                Some(v) => {
+                    let p = v.as_f64().ok_or_else(|| {
+                        step_err(
+                            n,
+                            "wait_for_change: min_change_percent должен быть числом 0.01–50",
+                        )
+                    })?;
+                    if !(0.01..=50.0).contains(&p) {
+                        return Err(step_err(
+                            n,
+                            "wait_for_change: min_change_percent должен быть от 0.01 до 50",
+                        ));
+                    }
+                    p
+                }
+            };
+            Ok(BatchAction::WaitForChange {
+                timeout_ms,
+                min_change_percent,
+            })
+        }
+        "wait_for_idle" => {
+            let timeout_ms = match step.get("timeout_ms") {
+                None | Some(Value::Null) => 5000,
+                Some(v) => {
+                    let t = v.as_u64().ok_or_else(|| {
+                        step_err(n, "wait_for_idle: timeout_ms должен быть целым 100–15000")
+                    })?;
+                    if !(100..=15_000).contains(&t) {
+                        return Err(step_err(
+                            n,
+                            "wait_for_idle: timeout_ms должен быть от 100 до 15000",
+                        ));
+                    }
+                    t
+                }
+            };
+            let stable_ms = match step.get("stable_ms") {
+                None | Some(Value::Null) => 400,
+                Some(v) => {
+                    let s = v.as_u64().ok_or_else(|| {
+                        step_err(n, "wait_for_idle: stable_ms должен быть целым 50–5000")
+                    })?;
+                    if !(50..=5000).contains(&s) {
+                        return Err(step_err(
+                            n,
+                            "wait_for_idle: stable_ms должен быть от 50 до 5000",
+                        ));
+                    }
+                    s
+                }
+            };
+            if stable_ms >= timeout_ms {
+                return Err(step_err(
+                    n,
+                    format!(
+                        "wait_for_idle: stable_ms ({stable_ms}) должен быть меньше timeout_ms ({timeout_ms})"
+                    ),
+                ));
+            }
+            let tolerance_percent = match step.get("tolerance_percent") {
+                None | Some(Value::Null) => 0.1,
+                Some(v) => {
+                    let p = v.as_f64().ok_or_else(|| {
+                        step_err(
+                            n,
+                            "wait_for_idle: tolerance_percent должен быть числом 0–10",
+                        )
+                    })?;
+                    if !(0.0..=10.0).contains(&p) {
+                        return Err(step_err(
+                            n,
+                            "wait_for_idle: tolerance_percent должен быть от 0 до 10",
+                        ));
+                    }
+                    p
+                }
+            };
+            Ok(BatchAction::WaitForIdle {
+                timeout_ms,
+                stable_ms,
+                tolerance_percent,
+            })
+        }
         "focus" => {
             let title = step
                 .get("title")
@@ -963,7 +1096,7 @@ fn parse_action(n: usize, step: &serde_json::Map<String, Value>) -> Result<Batch
         other => Err(step_err(
             n,
             format!(
-                "неизвестное действие «{other}» (допустимо: click, move, press, key_down, key_up, drag, type, scroll, wait, focus)"
+                "неизвестное действие «{other}» (допустимо: click, move, press, key_down, key_up, drag, type, scroll, wait, wait_for_change, wait_for_idle, focus)"
             ),
         )),
     }
@@ -1235,7 +1368,7 @@ fn parse_batch(args: &Value) -> Result<BatchSpec, String> {
 }
 
 fn summarize_counts(steps: &[BatchStep]) -> String {
-    let mut counts: [(&str, usize); 9] = [
+    let mut counts: [(&str, usize); 11] = [
         ("клики", 0),
         ("перемещения", 0),
         ("клавиши", 0),
@@ -1244,6 +1377,8 @@ fn summarize_counts(steps: &[BatchStep]) -> String {
         ("текст", 0),
         ("прокрутка", 0),
         ("паузы", 0),
+        ("ожидание изменения", 0),
+        ("ожидание стабилизации", 0),
         ("фокус", 0),
     ];
     for s in steps {
@@ -1256,7 +1391,9 @@ fn summarize_counts(steps: &[BatchStep]) -> String {
             BatchAction::Type { .. } => 5,
             BatchAction::Scroll { .. } => 6,
             BatchAction::Wait { .. } => 7,
-            BatchAction::Focus { .. } => 8,
+            BatchAction::WaitForChange { .. } => 8,
+            BatchAction::WaitForIdle { .. } => 9,
+            BatchAction::Focus { .. } => 10,
         };
         counts[idx].1 += 1;
     }
@@ -1300,10 +1437,130 @@ fn current_window_text() -> String {
     }
 }
 
+/// Ширина уменьшенного кадра для сравнения «экран изменился/стабилен»:
+/// 960 px быстрее снимается и сравнивается, шум сглаживается, мелкие
+/// изменения UI (диалог, поле, текст) остаются заметными.
+const WAIT_FRAME_WIDTH: u32 = 960;
+/// Допуск по каналу R/G/B (0–255) при сравнении кадров: отсекает
+/// компрессионный/антиалиасинговый шум, но не реальные изменения UI.
+const WAIT_CHANNEL_TOLERANCE: u8 = 24;
+/// Интервал опроса экрана в wait-действиях, мс.
+const WAIT_POLL_MS: u64 = 100;
+
+/// Результат одного шага батча: новое активное окно (после `focus`) и/или
+/// пояснение для журнала (wait_for_change / wait_for_idle).
+struct StepOutcome {
+    window: Option<window_tools::WindowInfo>,
+    detail: Option<String>,
+}
+
+impl StepOutcome {
+    fn none() -> Self {
+        Self {
+            window: None,
+            detail: None,
+        }
+    }
+}
+
+fn capture_wait_frame() -> Result<hephaestus_vision::RgbaFrame, String> {
+    hephaestus_vision::screen::capture_screen_rgba(None, WAIT_FRAME_WIDTH)
+        .map_err(|e| format!("снимок экрана для ожидания: {e}"))
+}
+
+/// Ждать, пока экран изменится относительно `baseline` не меньше чем на
+/// `min_change_percent` процентов пикселей. При срабатывании обновляет
+/// baseline на новый кадр (следующий wait_for_change в этом же батче будет
+/// ждать уже следующего изменения). При таймауте — ошибка с диагностикой.
+fn wait_for_change(
+    baseline: &mut Option<hephaestus_vision::RgbaFrame>,
+    timeout_ms: u64,
+    min_change_percent: f64,
+) -> Result<String, String> {
+    let base = baseline
+        .clone()
+        .ok_or_else(|| "wait_for_change: базовый кадр не снят".to_string())?;
+    let threshold = (min_change_percent / 100.0).clamp(0.0, 1.0);
+    let started = Instant::now();
+    let mut last_fraction = 0.0f64;
+    let mut frames = 0u32;
+    loop {
+        let cur = capture_wait_frame()?;
+        frames += 1;
+        let frac = base.changed_fraction(&cur, WAIT_CHANNEL_TOLERANCE);
+        last_fraction = last_fraction.max(frac);
+        if frac >= threshold {
+            let elapsed = started.elapsed().as_millis();
+            *baseline = Some(cur);
+            return Ok(format!(
+                "экран изменился на {:.2}% пикселей (порог {min_change_percent:.2}%) за {elapsed} мс, кадров {frames}",
+                frac * 100.0
+            ));
+        }
+        let elapsed = started.elapsed().as_millis() as u64;
+        if elapsed >= timeout_ms {
+            break;
+        }
+        let remain = timeout_ms - elapsed;
+        std::thread::sleep(Duration::from_millis(WAIT_POLL_MS.min(remain)));
+    }
+    Err(format!(
+        "экран НЕ изменился за {timeout_ms} мс: максимальное отличие от базового кадра {:.2}% пикселей (порог {min_change_percent:.2}%, кадров {frames}). Проверь, сработало ли предыдущее действие (окно/фокус), или увеличь timeout_ms",
+        last_fraction * 100.0
+    ))
+}
+
+/// Ждать, пока экран перестанет меняться: изменение между соседними
+/// кадрами ≤ `tolerance_percent` процентов пикселей дольше `stable_ms`.
+/// Baseline обновляется на последний кадр.
+fn wait_for_idle(
+    baseline: &mut Option<hephaestus_vision::RgbaFrame>,
+    timeout_ms: u64,
+    stable_ms: u64,
+    tolerance_percent: f64,
+) -> Result<String, String> {
+    let threshold = (tolerance_percent / 100.0).clamp(0.0, 1.0);
+    let started = Instant::now();
+    let mut prev = capture_wait_frame()?;
+    let mut stable_since = Instant::now();
+    let mut frames = 1u32;
+    let mut last_frac = 0.0f64;
+    loop {
+        let elapsed = started.elapsed().as_millis() as u64;
+        if elapsed >= timeout_ms {
+            break;
+        }
+        let remain = timeout_ms - elapsed;
+        std::thread::sleep(Duration::from_millis(WAIT_POLL_MS.min(remain)));
+        let cur = capture_wait_frame()?;
+        frames += 1;
+        let frac = prev.changed_fraction(&cur, WAIT_CHANNEL_TOLERANCE);
+        last_frac = frac;
+        if frac <= threshold {
+            if stable_since.elapsed().as_millis() as u64 >= stable_ms {
+                let elapsed = started.elapsed().as_millis();
+                *baseline = Some(cur);
+                return Ok(format!(
+                    "экран стабилен {stable_ms} мс (последнее изменение {:.2}% пикселей, допуск {tolerance_percent:.2}%) — всего {elapsed} мс, кадров {frames}",
+                    frac * 100.0
+                ));
+            }
+        } else {
+            stable_since = Instant::now();
+        }
+        prev = cur;
+    }
+    Err(format!(
+        "экран НЕ стабилизировался за {timeout_ms} мс: последнее изменение между кадрами {:.2}% пикселей (допуск {tolerance_percent:.2}%, требуется стабильность {stable_ms} мс, кадров {frames}). Приложение всё ещё меняет картинку (анимация/загрузка) — подожди ещё или проверь состояние",
+        last_frac * 100.0
+    ))
+}
+
 fn execute_batch_step(
     action: &BatchAction,
     coord_map: Option<&CoordMap>,
-) -> Result<Option<window_tools::WindowInfo>, String> {
+    wait_baseline: &mut Option<hephaestus_vision::RgbaFrame>,
+) -> Result<StepOutcome, String> {
     match action {
         BatchAction::Click { x, y, button, count } => {
             let at = match (x, y) {
@@ -1314,7 +1571,7 @@ fn execute_batch_step(
                 _ => None,
             };
             hephaestus_computer::click(*button, *count, at).map_err(join_error)?;
-            Ok(None)
+            Ok(StepOutcome::none())
         }
         BatchAction::Move { x, y } => {
             let (ix, iy) = match coord_map {
@@ -1322,19 +1579,19 @@ fn execute_batch_step(
                 None => (*x, *y),
             };
             hephaestus_computer::move_mouse(ix, iy).map_err(join_error)?;
-            Ok(None)
+            Ok(StepOutcome::none())
         }
         BatchAction::Press { keys } => {
             hephaestus_computer::press_keys(keys).map_err(join_error)?;
-            Ok(None)
+            Ok(StepOutcome::none())
         }
         BatchAction::KeyDown { keys } => {
             hephaestus_computer::key_down(keys).map_err(join_error)?;
-            Ok(None)
+            Ok(StepOutcome::none())
         }
         BatchAction::KeyUp { keys } => {
             hephaestus_computer::key_up(keys).map_err(join_error)?;
-            Ok(None)
+            Ok(StepOutcome::none())
         }
         BatchAction::Drag {
             from_x,
@@ -1354,23 +1611,47 @@ fn execute_batch_step(
             };
             hephaestus_computer::drag(*button, (fx, fy), (tx, ty), *duration_ms)
                 .map_err(join_error)?;
-            Ok(None)
+            Ok(StepOutcome::none())
         }
         BatchAction::Type { text } => {
             hephaestus_computer::type_text(text).map_err(join_error)?;
-            Ok(None)
+            Ok(StepOutcome::none())
         }
         BatchAction::Scroll { amount, horizontal } => {
             hephaestus_computer::scroll(*amount, *horizontal).map_err(join_error)?;
-            Ok(None)
+            Ok(StepOutcome::none())
         }
         BatchAction::Wait { ms } => {
             std::thread::sleep(Duration::from_millis(*ms));
-            Ok(None)
+            Ok(StepOutcome::none())
+        }
+        BatchAction::WaitForChange {
+            timeout_ms,
+            min_change_percent,
+        } => {
+            let detail = wait_for_change(wait_baseline, *timeout_ms, *min_change_percent)?;
+            Ok(StepOutcome {
+                window: None,
+                detail: Some(detail),
+            })
+        }
+        BatchAction::WaitForIdle {
+            timeout_ms,
+            stable_ms,
+            tolerance_percent,
+        } => {
+            let detail = wait_for_idle(wait_baseline, *timeout_ms, *stable_ms, *tolerance_percent)?;
+            Ok(StepOutcome {
+                window: None,
+                detail: Some(detail),
+            })
         }
         BatchAction::Focus { title } => {
             let w = window_tools::focus_window(title)?;
-            Ok(Some(w))
+            Ok(StepOutcome {
+                window: Some(w),
+                detail: None,
+            })
         }
     }
 }
@@ -1477,12 +1758,46 @@ fn run_batch(spec: &BatchSpec) -> (bool, String) {
         None
     };
 
+    // 2b. Базовый кадр для wait_for_change снимается ДО первого действия
+    // батча: типичный сценарий «клик → wait_for_change» ждёт изменения
+    // относительно состояния до клика. После срабатывания baseline
+    // обновляется на новый кадр (см. wait_for_change).
+    let needs_baseline = spec
+        .steps
+        .iter()
+        .any(|s| matches!(s.action, BatchAction::WaitForChange { .. }));
+    let mut wait_baseline: Option<hephaestus_vision::RgbaFrame> = if needs_baseline {
+        match capture_wait_frame() {
+            Ok(f) => Some(f),
+            Err(e) => {
+                return (
+                    false,
+                    format!(
+                        "❌ Батч не выполнен (0/{total} шагов): не удалось снять базовый кадр для wait_for_change: {e}."
+                    ),
+                );
+            }
+        }
+    } else {
+        None
+    };
+
     // 3. Шаги строго по порядку; стоп на первой ошибке.
     let mut held: Vec<String> = Vec::new();
     for (i, step) in spec.steps.iter().enumerate() {
         let n = i + 1;
 
-        if spec.keep_focus {
+        // Wait-шаги не вводят ничего в окно и не требуют, чтобы прежнее
+        // окно оставалось активным: предыдущее действие (например, клик по
+        // «ОК») могло штатно закрыть диалог, а wait_for_change как раз
+        // ждёт изменения экрана после этого.
+        let is_wait_step = matches!(
+            step.action,
+            BatchAction::Wait { .. }
+                | BatchAction::WaitForChange { .. }
+                | BatchAction::WaitForIdle { .. }
+        );
+        if spec.keep_focus && !is_wait_step {
             if let Some(exp) = &expected {
                 match window_tools::active_window() {
                     Ok(active) if exp.matches(&active) => {}
@@ -1518,8 +1833,8 @@ fn run_batch(spec: &BatchSpec) -> (bool, String) {
         }
 
         let label = step.action.label();
-        match execute_batch_step(&step.action, coord_map.as_ref()) {
-            Ok(new_window) => {
+        match execute_batch_step(&step.action, coord_map.as_ref(), &mut wait_baseline) {
+            Ok(outcome) => {
                 match &step.action {
                     BatchAction::KeyDown { keys } => {
                         for k in keys {
@@ -1536,7 +1851,7 @@ fn run_batch(spec: &BatchSpec) -> (bool, String) {
                     }
                     _ => {}
                 }
-                if let Some(w) = new_window {
+                if let Some(w) = outcome.window {
                     if spec.keep_focus {
                         expected = Some(ExpectedWindow::ExactId {
                             id: w.id.clone(),
@@ -1547,11 +1862,20 @@ fn run_batch(spec: &BatchSpec) -> (bool, String) {
                         "{n}. {label} — ок (активно «{}»)",
                         w.title
                     ));
+                } else if let Some(detail) = outcome.detail {
+                    log.push(format!("{n}. {label} — ок: {detail}"));
                 } else {
                     log.push(format!("{n}. {label} — ок"));
                 }
                 let delay = step.delay_ms.unwrap_or(spec.delay_ms);
-                if delay > 0 && !matches!(step.action, BatchAction::Wait { .. }) {
+                if delay > 0
+                    && !matches!(
+                        step.action,
+                        BatchAction::Wait { .. }
+                            | BatchAction::WaitForChange { .. }
+                            | BatchAction::WaitForIdle { .. }
+                    )
+                {
                     std::thread::sleep(Duration::from_millis(delay));
                 }
             }
@@ -1623,7 +1947,13 @@ impl Tool for ComputerBatchTool {
          move (x,y), press (keys — массив или строка через +), \
          key_down/key_up (keys — удержать/отпустить клавиши; обязаны быть сбалансированы внутри батча), \
          drag (x,y — начало, to_x,to_y — конец, button, duration_ms 50–10000; плавное перетаскивание), \
-         type (text), scroll (amount ±50, horizontal), wait (ms 1–10000), focus (title — переключить окно). \
+         type (text), scroll (amount ±50, horizontal), wait (ms 1–10000), \
+         wait_for_change (timeout_ms 100–15000, по умолчанию 3000; min_change_percent 0.01–50, \
+         по умолчанию 0.2 — ждать, пока экран изменится относительно кадра ДО начала батча, \
+         например после клика открылся диалог; при таймауте шаг завершает батч ошибкой), \
+         wait_for_idle (timeout_ms 100–15000, по умолчанию 5000; stable_ms 50–5000, по умолчанию 400; \
+         tolerance_percent 0–10, по умолчанию 0.1 — ждать, пока экран перестанет меняться; полезно \
+         после запуска приложения/загрузки), focus (title — переключить окно). \
          expect_window (ОБЯЗАТЕЛЕН) — подстрока заголовка/класса окна, которое должно \
          быть активно перед началом (иначе батч не выполняется); focus_first=true — \
          сначала сфокусировать это окно; keep_focus=true (по умолчанию) — проверять, \
@@ -1666,7 +1996,7 @@ impl Tool for ComputerBatchTool {
                         "properties": {
                             "action": {
                                 "type": "string",
-                                "enum": ["click", "move", "press", "key_down", "key_up", "drag", "type", "scroll", "wait", "focus"],
+                                "enum": ["click", "move", "press", "key_down", "key_up", "drag", "type", "scroll", "wait", "wait_for_change", "wait_for_idle", "focus"],
                                 "description": "Тип действия"
                             },
                             "x": {"type": "integer", "description": "X-координата со снимка (click/move; для drag — начало перетаскивания)"},
@@ -1687,6 +2017,10 @@ impl Tool for ComputerBatchTool {
                             "amount": {"type": "integer", "description": "Прокрутка для scroll (ненулевая, ±50)"},
                             "horizontal": {"type": "boolean", "description": "Горизонтальная прокрутка (по умолчанию false)"},
                             "ms": {"type": "integer", "minimum": 1, "maximum": 10000, "description": "Пауза в мс для wait"},
+                            "timeout_ms": {"type": "integer", "minimum": 100, "maximum": 15000, "description": "Максимальное ожидание для wait_for_change (по умолчанию 3000) / wait_for_idle (по умолчанию 5000)"},
+                            "min_change_percent": {"type": "number", "minimum": 0.01, "maximum": 50, "description": "wait_for_change: доля пикселей экрана в процентах, которая должна измениться (по умолчанию 0.2)"},
+                            "stable_ms": {"type": "integer", "minimum": 50, "maximum": 5000, "description": "wait_for_idle: сколько мс экран должен не меняться (по умолчанию 400)"},
+                            "tolerance_percent": {"type": "number", "minimum": 0, "maximum": 10, "description": "wait_for_idle: допустимый процент изменившихся пикселей между кадрами (по умолчанию 0.1)"},
                             "title": {"type": "string", "description": "Подстрока заголовка/класса окна для focus"},
                             "delay_ms": {"type": "integer", "minimum": 0, "maximum": 2000, "description": "Пауза после этого шага, мс"}
                         },
@@ -1889,6 +2223,23 @@ mod tests {
     }
 
     #[test]
+    fn batch_accepts_chords_inside_keys_array() {
+        let spec = parse_batch(&json!({
+            "expect_window": "Test",
+            "steps": [
+                {"action": "press", "keys": ["ctrl+a"]},
+                {"action": "press", "keys": ["a", "Control"]},
+                {"action": "press", "keys": ["ctrl+s"]}
+            ]
+        }))
+        .expect("аккорды внутри массива должны разбираться");
+        match &spec.steps[0].action {
+            BatchAction::Press { keys } => assert_eq!(keys, &vec!["ctrl".to_string(), "a".to_string()]),
+            other => panic!("ожидался Press, получено {other:?}"),
+        }
+    }
+
+    #[test]
     fn batch_parses_drag_and_held_keys() {
         let spec = parse_batch(&json!({
             "expect_window": "Blender",
@@ -1953,6 +2304,98 @@ mod tests {
             (
                 json!({"expect_window": "Test", "steps": [{"action": "drag", "x": 5, "y": 5, "to_x": 5, "to_y": 5}]}),
                 "совпадают",
+            ),
+        ];
+        for (input, needle) in cases {
+            let err = parse_batch(&input).expect_err(&format!("должно упасть: {input}"));
+            assert!(err.contains(needle), "ожидалось «{needle}» в ошибке: {err}");
+        }
+    }
+
+    #[test]
+    fn batch_parses_wait_for_change_and_idle() {
+        let spec = parse_batch(&json!({
+            "expect_window": "zenity",
+            "steps": [
+                {"action": "click", "x": 100, "y": 200},
+                {"action": "wait_for_change"},
+                {"action": "wait_for_change", "timeout_ms": 5000, "min_change_percent": 1.5},
+                {"action": "wait_for_idle"},
+                {"action": "wait_for_idle", "timeout_ms": 8000, "stable_ms": 600, "tolerance_percent": 0.3}
+            ]
+        }))
+        .expect("валидный батч с ожиданиями");
+        assert_eq!(spec.steps.len(), 5);
+        match &spec.steps[1].action {
+            BatchAction::WaitForChange { timeout_ms, min_change_percent } => {
+                assert_eq!(*timeout_ms, 3000);
+                assert!((*min_change_percent - 0.2).abs() < 1e-9);
+            }
+            other => panic!("ожидался WaitForChange, получено {other:?}"),
+        }
+        match &spec.steps[2].action {
+            BatchAction::WaitForChange { timeout_ms, min_change_percent } => {
+                assert_eq!(*timeout_ms, 5000);
+                assert!((*min_change_percent - 1.5).abs() < 1e-9);
+            }
+            other => panic!("ожидался WaitForChange, получено {other:?}"),
+        }
+        match &spec.steps[3].action {
+            BatchAction::WaitForIdle { timeout_ms, stable_ms, tolerance_percent } => {
+                assert_eq!(*timeout_ms, 5000);
+                assert_eq!(*stable_ms, 400);
+                assert!((*tolerance_percent - 0.1).abs() < 1e-9);
+            }
+            other => panic!("ожидался WaitForIdle, получено {other:?}"),
+        }
+        assert_eq!(
+            spec.steps[1].action.label(),
+            "ждать изменения экрана до 3000 мс (≥0.2% пикселей)"
+        );
+        assert_eq!(
+            spec.steps[3].action.label(),
+            "ждать стабилизации экрана до 5000 мс (стабильно 400 мс, допуск 0.1%)"
+        );
+        let summary = summarize_counts(&spec.steps);
+        assert!(summary.contains("ожидание изменения×2"), "{summary}");
+        assert!(summary.contains("ожидание стабилизации×2"), "{summary}");
+        assert!(summary.contains("клики×1"), "{summary}");
+    }
+
+    #[test]
+    fn batch_rejects_bad_wait_for_change_and_idle() {
+        let cases = [
+            (
+                json!({"expect_window": "Test", "steps": [{"action": "wait_for_change", "timeout_ms": 50}]}),
+                "timeout_ms",
+            ),
+            (
+                json!({"expect_window": "Test", "steps": [{"action": "wait_for_change", "timeout_ms": 20000}]}),
+                "timeout_ms",
+            ),
+            (
+                json!({"expect_window": "Test", "steps": [{"action": "wait_for_change", "min_change_percent": 0.0}]}),
+                "min_change_percent",
+            ),
+            (
+                json!({"expect_window": "Test", "steps": [{"action": "wait_for_change", "min_change_percent": 99}]}),
+                "min_change_percent",
+            ),
+            (
+                json!({"expect_window": "Test", "steps": [{"action": "wait_for_idle", "stable_ms": 10}]}),
+                "stable_ms",
+            ),
+            (
+                json!({"expect_window": "Test", "steps": [{"action": "wait_for_idle", "timeout_ms": 500, "stable_ms": 500}]}),
+                "меньше timeout_ms",
+            ),
+            (
+                json!({"expect_window": "Test", "steps": [{"action": "wait_for_idle", "tolerance_percent": 20}]}),
+                "tolerance_percent",
+            ),
+            (
+                json!({"expect_window": "Test", "steps": [{"action": "wait_for_idle", "timeout_ms": 10}]}),
+                "timeout_ms",
             ),
         ];
         for (input, needle) in cases {

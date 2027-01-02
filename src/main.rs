@@ -35,6 +35,7 @@ mod hephaestus_logo;
 // подключены, но НЕ встроены в главный цикл Agent::chat() — см. описание
 // в начале самих этих файлов и в STATUS_RU.md.
 mod ocr;
+mod observe;
 mod vision_sidecar;
 mod vector_search;
 mod repomap;

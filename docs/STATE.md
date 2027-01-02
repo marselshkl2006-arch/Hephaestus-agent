@@ -1,4 +1,4 @@
-# Состояние проекта Гефест (актуально на 2027-01-01)
+# Состояние проекта Гефест (актуально на 2027-01-02)
 
 Короткая «карта» проекта: что работает, как запускать, что ограничено и куда
 смотреть дальше. Исторические документы (`STATUS_RU.md`, `docs/PLAN-*.md`)
@@ -21,7 +21,7 @@ Cargo workspace:
 
 ```bash
 cargo build --release          # бинарник: target/release/hephaestus-rs (~22 МБ)
-cargo test --workspace         # 198 passed, 0 failed, 10 ignored (live-тесты)
+cargo test --workspace         # 213 passed, 0 failed, 10 ignored (live-тесты)
 ```
 
 Live-тесты (`tests/live.rs` в крейтах) требуют реального экрана/камеры/микрофона
@@ -53,10 +53,28 @@ Telegram-токен в сети не проходит (`api.telegram.org` нед
 - `screen_capture` — снимок экрана PNG (по умолчанию нативный), опционально
   `region`, `question` для VL-модуля; OCR-координаты и отчёт зрения приходят
   следующим user-сообщением;
+- `computer_observe` (Observation v2, `src/observe.rs`) — структурированная
+  карта экрана за один вызов, без VL: активное окно, курсор, элементы AT-SPI
+  (`scripts/atspi_tree.py` через `pyatspi`, `getExtents(1)` — WINDOW_COORDS)
+  и строки OCR (`src/ocr.rs`, bbox + `group_lines`) в виде единых меток
+  set-of-marks `a1…`/`t1…` с `center=(x,y)` в пикселях полного снимка;
+  `annotate: true` рисует рамки (`scripts/sofm_draw.py`) в
+  `/tmp/hephaestus_observe_marks.png`; разрешение — `screen`. OCR режется по
+  области активного окна (~0.5 с вместо ~5 с), AT-SPI-координаты
+  калибруются по OCR (`calibrate_atspi_shifts`); логическая сетка берётся из
+  KWin (`kdotool kwinscript`: 1800×1125 при снимке 2880×1800, scale 1.6), а
+  не из ошибочных 1807×1129 xcap;
 - `computer_batch` — атомарный батч действий в окне `expect_window`:
   `click`, `move`, `press`, `key_down`, `key_up`, `drag`, `type`, `scroll`,
-  `wait`, `focus`; валидация всего батча до выполнения; координаты — в
-  пикселях нативного снимка, пересчёт в логическую сетку ввода в `CoordMap`;
+  `wait`, `wait_for_change`, `wait_for_idle`, `focus`; валидация всего
+  батча до выполнения; координаты — в пикселях нативного снимка, пересчёт в
+  логическую сетку ввода в `CoordMap`. `wait_for_change` ждёт изменения
+  экрана относительно кадра до начала батча (порог `min_change_percent`,
+  baseline обновляется после срабатывания), `wait_for_idle` ждёт
+  стабилизации картинки (`stable_ms`); оба сравнивают RGBA-кадр 960 px
+  (`RgbaFrame::changed_fraction`), таймаут — ошибка с диагностикой.
+  Wait-шаги не требуют прежнего активного окна (`keep_focus` не checked:
+  предыдущий клик мог штатно закрыть диалог);
 - `computer_info`, `window_list`, `window_focus`, `screen_list`, одиночные
   `mouse_*`/`press_keys`/`type_text`;
 - `tool_guard`: doom-loop (идентичные вызовы в ходе), лимиты вызовов,
@@ -83,9 +101,18 @@ Telegram-токен в сети не проходит (`api.telegram.org` нед
 
 - Основная модель **не видит картинку**: получает текстовый отчёт VL + OCR.
 - VL `qwen2.5vl:3b` на CPU слабая: путает мелкие цифры и координаты.
-  Опора — OCR-координаты, AT-SPI и детерминированные ориентиры/playbook'и.
-- Blender GHOST не отдаёт AT-SPI-дерево; для него работают OCR + известные
-  координаты окна (английский UI включается `BLENDER_USER_CONFIG=/tmp/opencode/bcfg`,
+  Опора — OCR-координаты, AT-SPI (`computer_observe`) и детерминированные
+  ориентиры/playbook'и.
+- AT-SPI: GTK4 (zenity) отдаёт в `getExtents(0)` нули, а `getExtents(1)`
+  (WINDOW_COORDS) — раскладку без CSS-отступов/полей контейнеров: поля ввода
+  и кнопки смещены на разную величину относительно реальных пикселей.
+  `computer_observe` калибрует сдвиги по OCR-строкам (совпадение подписей
+  AT-SPI и текста OCR, сдвиг наследуется по группе родителя в AT-SPI); без
+  OCR-совпадений остаются сырые окно-относительные координаты. Вызов
+  `getExtents(3)` роняет zenity (SIGABRT) — используется только 0/1.
+  Chrome без включённой accessibility отдаёт пустое дерево; Blender GHOST
+  AT-SPI не отдаёт вовсе. Для них работают OCR + известные координаты окна
+  (английский UI включается `BLENDER_USER_CONFIG=/tmp/opencode/bcfg`,
   файлы 5.3 хранить с расширением `.blend`).
 - Фокус окна обязателен: батч проверяет активное окно (`kdotool`).
   На время прогона скрипт переключает раскладку на us и возвращает прежнюю.
@@ -106,6 +133,7 @@ Telegram-токен в сети не проходит (`api.telegram.org` нед
 - `src/*.bak*` и `WIRING.diff` остаются на диске и игнорируются git (`*.bak*`);
   после стабилизации их можно перенести в архив вне репо.
 - `STATUS_RU.md` (август) устарел; актуальная сводка — этот файл.
-- Следующие шаги CU v2: Observation v2 (`computer_observe`: OCR bbox +
-  AT-SPI + set-of-marks), `wait_for_change`/`wait_for_idle`, clipboard,
-  расширение benchmark'а до 15–20 задач.
+- Следующие шаги CU v2: живая проверка `wait_for_idle`, регрессия
+  `simple_zenity`/`simple_featherpad`, clipboard get/set, запуск
+  приложений/управление окнами, замкнутый цикл see→act→diff→verify,
+  playbook'и/навыки, расширение benchmark'а до 15–20 задач.

@@ -47,7 +47,10 @@ pub fn doom_loop_limit(name: &str) -> usize {
     if let Some(v) = env_limit("HEPHAESTUS_DOOM_LOOP_LIMIT") {
         return v;
     }
-    if matches!(name, "screen_capture" | "window_list" | "computer_info") {
+    if matches!(
+        name,
+        "screen_capture" | "window_list" | "computer_info" | "computer_observe"
+    ) {
         12
     } else {
         DOOM_LOOP_LIMIT

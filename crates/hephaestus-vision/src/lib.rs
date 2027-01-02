@@ -170,6 +170,55 @@ pub fn shrink_data_url_for_vision(data_url: &str, max_width: u32) -> String {
     }
 }
 
+/// Декодированный кадр RGBA в памяти — для сравнения «экран изменился?»
+/// (wait_for_change / wait_for_idle) без повторного кодирования в PNG.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RgbaFrame {
+    pub width: u32,
+    pub height: u32,
+    /// Сырые RGBA-пиксели, `width * height * 4` байт.
+    pub pixels: Vec<u8>,
+}
+
+impl RgbaFrame {
+    pub fn new(width: u32, height: u32, pixels: Vec<u8>) -> Self {
+        Self { width, height, pixels }
+    }
+
+    /// Декодировать PNG/JPEG-байты (или data URL) в RGBA-кадр.
+    pub fn from_encoded(bytes: &[u8]) -> Result<Self, VisionError> {
+        let img = image::load_from_memory(bytes)
+            .map_err(|e| VisionError::capture(format!("декодирование кадра: {e}")))?;
+        let rgba = img.to_rgba8();
+        Ok(Self::new(rgba.width(), rgba.height(), rgba.into_raw()))
+    }
+
+    /// Доля пикселей, отличающихся от `other` сильнее `channel_tolerance`
+    /// (0–255) хотя бы по одному из каналов R/G/B. 0.0 — кадры идентичны;
+    /// 1.0 — отличаются все пиксели или размеры кадров не совпали.
+    pub fn changed_fraction(&self, other: &Self, channel_tolerance: u8) -> f64 {
+        if self.width != other.width || self.height != other.height {
+            return 1.0;
+        }
+        let total = (self.width as usize) * (self.height as usize);
+        if total == 0 || self.pixels.len() < total * 4 || other.pixels.len() < total * 4 {
+            return 0.0;
+        }
+        let tol = channel_tolerance as i32;
+        let mut changed = 0usize;
+        for i in 0..total {
+            let a = i * 4;
+            let dr = (self.pixels[a] as i32 - other.pixels[a] as i32).abs();
+            let dg = (self.pixels[a + 1] as i32 - other.pixels[a + 1] as i32).abs();
+            let db = (self.pixels[a + 2] as i32 - other.pixels[a + 2] as i32).abs();
+            if dr > tol || dg > tol || db > tol {
+                changed += 1;
+            }
+        }
+        changed as f64 / total as f64
+    }
+}
+
 /// Уменьшить изображение до `max_width`, сохранив пропорции.
 /// Апскейл не делаем: если кадр уже — возвращаем как есть.
 pub(crate) fn fit_width(mut img: image::DynamicImage, max_width: u32) -> image::DynamicImage {
@@ -251,5 +300,27 @@ mod tests {
         // Кадр уже лимита и невалидный ввод — без изменений.
         assert_eq!(shrink_data_url_for_vision(&url, 640), url);
         assert_eq!(shrink_data_url_for_vision("не data url", 160), "не data url");
+    }
+
+    #[test]
+    fn changed_fraction_counts_pixels_above_tolerance() {
+        let base = RgbaFrame::new(2, 2, vec![10, 10, 10, 255].repeat(4));
+        let mut one = base.clone();
+        one.pixels[0] = 100; // один пиксель (R=100 vs 10)
+        assert_eq!(base.changed_fraction(&one, 20), 0.25);
+        // Допуск 100 — разница 90 не считается изменением.
+        assert_eq!(base.changed_fraction(&one, 100), 0.0);
+        // Тот же кадр — 0, другой размер — 1.
+        assert_eq!(base.changed_fraction(&base.clone(), 0), 0.0);
+        assert_eq!(base.changed_fraction(&RgbaFrame::new(3, 2, vec![]), 0), 1.0);
+    }
+
+    #[test]
+    fn rgba_frame_decodes_png_roundtrip() {
+        let img = synthetic();
+        let frame = RgbaFrame::from_encoded(&encode_png(&img).unwrap()).unwrap();
+        assert_eq!((frame.width, frame.height), (320, 200));
+        assert_eq!(frame.pixels.len(), 320 * 200 * 4);
+        assert_eq!(frame.changed_fraction(&frame.clone(), 0), 0.0);
     }
 }

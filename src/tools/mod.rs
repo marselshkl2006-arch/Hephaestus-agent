@@ -517,6 +517,12 @@ pub fn create_tools(env: ToolsEnv) -> SharedToolRegistry {
         "computer_batch",
         Arc::new(computer_tools::ComputerBatchTool::new(permissions.clone())),
     );
+    // Observation v2: структурированное наблюдение экрана (AT-SPI + OCR +
+    // set-of-marks) — текст для основной модели, без VL-сайдкара.
+    registry.register(
+        "computer_observe",
+        Arc::new(crate::observe::ComputerObserveTool::new(permissions.clone())),
+    );
     // Окна: список/фокус через kdotool (KWin Wayland), с X11-фолбэком.
     registry.register("window_list", Arc::new(window_tools::WindowListTool));
     registry.register(
