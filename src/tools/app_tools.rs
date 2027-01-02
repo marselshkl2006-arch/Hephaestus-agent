@@ -183,6 +183,11 @@ fn launch_sync(
         c.args(&plan.args);
         c
     };
+    // Qt-приложения (Featherpad и т.п.) отдают AT-SPI-дерево только с
+    // принудительно включённым мостом доступности — иначе computer_observe
+    // видит лишь OCR-строки.
+    cmd.env("QT_LINUX_ACCESSIBILITY_ALWAYS_ON", "1");
+    cmd.env("QT_ACCESSIBILITY", "1");
     cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
     let mut child = cmd.spawn().map_err(|e| {
         format!(

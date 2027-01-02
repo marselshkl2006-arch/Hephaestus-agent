@@ -175,11 +175,14 @@ pub fn atspi_offset(
     match (frame_rect, window_geom) {
         (Some(fr), Some((wx, wy, ww, wh))) => {
             let (fx, fy, fw, fh) = (fr[0] as f64, fr[1] as f64, fr[2] as f64, fr[3] as f64);
+            // Qt/KDE-диалоги (Featherpad и т.п.): kdotool отдаёт внешнюю
+            // рамку с заголовком (≈10 px ширина, ≈33 px высота), а AT-SPI —
+            // клиентскую область, поэтому размеры расходятся на декорации.
             let looks_window_relative = fx.abs() < 1.5
                 && fy.abs() < 1.5
                 && (wx.abs() > 1.5 || wy.abs() > 1.5)
-                && (fw - ww).abs() <= 12.0
-                && (fh - wh).abs() <= 12.0;
+                && (fw - ww).abs() <= 100.0
+                && (fh - wh).abs() <= 100.0;
             if looks_window_relative {
                 (wx, wy)
             } else {
@@ -1025,6 +1028,23 @@ mod tests {
         // 1425*1.6 = 2280 (без +750)
         assert!((marks[0].bbox.0 - 2280).abs() <= 1, "{:?}", marks[0]);
         assert_eq!(marks[0].actions, vec!["click".to_string()]);
+    }
+
+    #[test]
+    fn atspi_offset_handles_decorated_qt_dialog() {
+        // Featherpad «Сохранить как...»: AT-SPI frame [0,0,1008,630]
+        // (клиентская область), kdotool — рамка 1018.125x663 в (390.9375,246.5).
+        let off = atspi_offset(
+            Some([0, 0, 1008, 630]),
+            Some((390.9375, 246.5, 1018.125, 663.0)),
+        );
+        assert!((off.0 - 390.9375).abs() < 0.01, "{off:?}");
+        assert!((off.1 - 246.5).abs() < 0.01, "{off:?}");
+        // Слишком большая разница размеров — не доверяем (экранные координаты).
+        assert_eq!(
+            atspi_offset(Some([0, 0, 300, 298]), Some((750.0, 429.0, 1800.0, 1125.0))),
+            (0.0, 0.0)
+        );
     }
 
     fn ocr_line(text: &str, cx: i32, cy: i32, w: i32, h: i32) -> OcrLine {

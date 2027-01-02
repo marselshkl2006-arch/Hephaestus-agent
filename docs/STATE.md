@@ -21,7 +21,7 @@ Cargo workspace:
 
 ```bash
 cargo build --release          # бинарник: target/release/hephaestus-rs (~22 МБ)
-cargo test --workspace         # 216 passed, 0 failed, 10 ignored (live-тесты)
+cargo test --workspace         # 217 passed, 0 failed, 10 ignored (live-тесты)
 ```
 
 Live-тесты (`tests/live.rs` в крейтах) требуют реального экрана/камеры/микрофона
@@ -59,7 +59,11 @@ Telegram-токен в сети не проходит (`api.telegram.org` нед
   и строки OCR (`src/ocr.rs`, bbox + `group_lines`) в виде единых меток
   set-of-marks `a1…`/`t1…` с `center=(x,y)` в пикселях полного снимка;
   `annotate: true` рисует рамки (`scripts/sofm_draw.py`) в
-  `/tmp/hephaestus_observe_marks.png`; разрешение — `screen`. OCR режется по
+  `/tmp/hephaestus_observe_marks.png`; разрешение — `screen`. Qt-приложения
+  (Featherpad и т.п.) отдают AT-SPI только с
+  `QT_LINUX_ACCESSIBILITY_ALWAYS_ON=1` — `app_launch` и стенд выставляют её
+  запускаемым приложениям, тогда в `computer_observe` видны поля и кнопки
+  диалогов Qt. OCR режется по
   области активного окна (~0.5 с вместо ~5 с), AT-SPI-координаты
   калибруются по OCR (`calibrate_atspi_shifts`); логическая сетка берётся из
   KWin (`kdotool kwinscript`: 1800×1125 при снимке 2880×1800, scale 1.6), а
@@ -89,10 +93,11 @@ Telegram-токен в сети не проходит (`api.telegram.org` нед
 ### Как устроен замеренный прогон
 
 Скрипты стенда лежат в репозитории: `bench/cu/` (см. `bench/cu/README.md`).
-Задачи (11): B (Array + Subdivision + материал + ключевые кадры в Blender) и C
-(Array + красный материал), плюс 9 простых задач в обычных приложениях
-(zenity-формы/entry/список, Featherpad, `computer_observe`, `wait_for_change`/
-`wait_for_idle`, `clipboard_get`/`set`, `app_launch`, `window_focus`).
+Задачи (12): B (Array + Subdivision + материал + ключевые кадры в Blender) и C
+(Array + красный материал), плюс 10 простых задач в обычных приложениях
+(zenity-формы/entry/список, Featherpad + «Сохранить как», `computer_observe`,
+`wait_for_change`/`wait_for_idle`, `clipboard_get`/`set`, `app_launch`,
+`window_focus`).
 Результат каждой задачи проверяется headless (файл Blender через `bpy`,
 содержимое файла текстового редактора и т.п.), а не со слов модели.
 
@@ -116,7 +121,9 @@ Telegram-токен в сети не проходит (`api.telegram.org` нед
   OCR-совпадений остаются сырые окно-относительные координаты. Вызов
   `getExtents(3)` роняет zenity (SIGABRT) — используется только 0/1.
   Chrome без включённой accessibility отдаёт пустое дерево; Blender GHOST
-  AT-SPI не отдаёт вовсе. Для них работают OCR + известные координаты окна
+  AT-SPI не отдаёт вовсе; Qt-приложения без `QT_LINUX_ACCESSIBILITY_ALWAYS_ON=1`
+  тоже молчат (с переменной — отдают полное дерево, включая диалоги).
+  Для них работают OCR + известные координаты окна
   (английский UI включается `BLENDER_USER_CONFIG=/tmp/opencode/bcfg`,
   файлы 5.3 хранить с расширением `.blend`).
 - Фокус окна обязателен: батч проверяет активное окно (`kdotool`).
@@ -139,7 +146,8 @@ Telegram-токен в сети не проходит (`api.telegram.org` нед
   после стабилизации их можно перенести в архив вне репо.
 - `STATUS_RU.md` (август) устарел; актуальная сводка — этот файл.
 - Следующие шаги CU v2: живая проверка `wait_for_idle`, clipboard/app_launch,
-  `window_focus` и zenity-списка уже пройдена (`simple_clipboard_idle`,
-  `simple_clipboard_set`, `simple_app_launch`, `simple_window_focus`,
-  `simple_zenity_list`); дальше — замкнутый цикл see→act→diff→verify,
-  playbook'и/навыки, расширение benchmark'а до 15–20 задач (сейчас 11).
+  `window_focus`, zenity-списка и Qt-диалога «Сохранить как» уже пройдена
+  (`simple_clipboard_idle`, `simple_clipboard_set`, `simple_app_launch`,
+  `simple_window_focus`, `simple_zenity_list`, `simple_featherpad_saveas`);
+  дальше — замкнутый цикл see→act→diff→verify, playbook'и/навыки, расширение
+  benchmark'а до 15–20 задач (сейчас 12).

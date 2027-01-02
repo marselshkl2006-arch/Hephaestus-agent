@@ -45,7 +45,15 @@ STATE_DB = Path(os.environ.get(
 DISPLAY = os.environ.get("DISPLAY", ":1")
 KDOTOOL = Path.home() / ".local/bin/kdotool"
 BIN = Path(os.environ.get("HEPHAESTUS_BIN", str(ROOT / "target/release/hephaestus-rs")))
-ENV = {**os.environ, "DISPLAY": DISPLAY, "PATH": f"{Path.home() / '.local/bin'}:{os.environ.get('PATH', '')}"}
+ENV = {
+    **os.environ,
+    "DISPLAY": DISPLAY,
+    "PATH": f"{Path.home() / '.local/bin'}:{os.environ.get('PATH', '')}",
+    # Qt-приложения (Featherpad и т.п.) отдают AT-SPI-дерево только с
+    # принудительно включённым мостом доступности.
+    "QT_LINUX_ACCESSIBILITY_ALWAYS_ON": "1",
+    "QT_ACCESSIBILITY": "1",
+}
 
 BLENDER_CONFIG = Path("/tmp/opencode/bcfg")
 
@@ -247,6 +255,9 @@ FOCUS_EXPECTED = "Second 42"
 LIST_TITLE = "Выбор цвета"
 LIST_OUT = Path("/tmp/opencode/bench/list_out.txt")
 LIST_EXPECTED = "Зелёный"
+SAVEAS_SRC = Path("/tmp/opencode/bench/saveas_src.txt")
+SAVEAS_OUT = Path("/tmp/opencode/bench/saveas_out.txt")
+SAVEAS_EXPECTED = "old saveas"
 
 
 def check_featherpad():
@@ -265,6 +276,22 @@ def check_launch():
     got = raw.rstrip("\n")
     ok = got == LAUNCH_EXPECTED
     return ok, {"got": got[:200], "expected": LAUNCH_EXPECTED}
+
+
+def check_saveas():
+    if not SAVEAS_OUT.exists():
+        return False, "новый файл saveas_out.txt не создан"
+    raw = SAVEAS_OUT.read_text(encoding="utf-8", errors="replace").replace("\r\n", "\n")
+    got = raw.rstrip("\n")
+    src_raw = SAVEAS_SRC.read_text(encoding="utf-8", errors="replace").replace("\r\n", "\n").rstrip("\n") if SAVEAS_SRC.exists() else None
+    active = kdotool("getactivewindow", "getwindowname")
+    ok = got == SAVEAS_EXPECTED and src_raw == SAVEAS_EXPECTED
+    return ok, {
+        "got": got[:200],
+        "expected": SAVEAS_EXPECTED,
+        "source_got": (src_raw or "")[:200],
+        "active_window": active[:200],
+    }
 
 
 def check_zenity():
@@ -380,6 +407,32 @@ class FeatherpadTask(Task):
 
     def cleanup(self):
         kill_pattern(r"featherpad /tmp/opencode/bench/simple_fp\.txt")
+
+
+class FeatherpadSaveAsTask(Task):
+    """Featherpad: Ctrl+Shift+S, в диалоге «Сохранить как...» ввести новое имя
+    файла (в той же папке) и сохранить; проверяется содержимое нового файла."""
+
+    name = "simple_featherpad_saveas"
+    title = "Featherpad: «Сохранить как» под новым именем (диалог Qt)"
+    prompt = "simple_featherpad_saveas.md"
+    expect_window = "saveas_src"
+    app = "featherpad"
+
+    def setup(self) -> bool:
+        kill_pattern(r"featherpad /tmp/opencode/bench/saveas_src\.txt")
+        SAVEAS_SRC.parent.mkdir(parents=True, exist_ok=True)
+        SAVEAS_SRC.write_text(SAVEAS_EXPECTED + "\n", encoding="utf-8")
+        if SAVEAS_OUT.exists():
+            SAVEAS_OUT.unlink()
+        launch_bg(["featherpad", str(SAVEAS_SRC)], "simple_featherpad_saveas_app.log")
+        return activate_window(self.expect_window)
+
+    def check(self):
+        return check_saveas()
+
+    def cleanup(self):
+        kill_pattern(r"featherpad /tmp/opencode/bench/saveas_src\.txt")
 
 
 class ZenityTask(Task):
@@ -606,6 +659,7 @@ TASKS = {
         BlenderB(),
         BlenderC(),
         FeatherpadTask(),
+        FeatherpadSaveAsTask(),
         ZenityTask(),
         ZenityObserveTask(),
         ClipboardIdleTask(),

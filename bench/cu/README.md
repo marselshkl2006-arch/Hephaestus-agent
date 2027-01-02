@@ -20,7 +20,9 @@ python3 bench/cu/run_bench.py summary       # сводка по results/*.json
 Требования окружения: `DISPLAY` (по умолчанию `:1`) с KDE/KWin, `kdotool` в
 `~/.local/bin`, `tesseract` (rus+eng), `spectacle`, `featherpad`, `zenity`,
 `blender` 5.3 (для blender-задач; английский UI через
-`BLENDER_USER_CONFIG=/tmp/opencode/bcfg`). Агент должен быть собран
+`BLENDER_USER_CONFIG=/tmp/opencode/bcfg`). Qt-приложения стенд запускает с
+`QT_LINUX_ACCESSIBILITY_ALWAYS_ON=1` / `QT_ACCESSIBILITY=1`, чтобы они
+отдавали AT-SPI-дерево (та же переменная есть в `app_launch`). Агент должен быть собран
 (`target/release/hephaestus-rs`, можно переопределить `HEPHAESTUS_BIN`).
 
 Рабочие файлы прогонов: `/tmp/opencode/cu_bench/` (`logs/`, `run/`,
@@ -41,6 +43,7 @@ python3 bench/cu/run_bench.py summary       # сводка по results/*.json
 | `simple_clipboard_set` | Zenity-форма: записать `Set-2027!` в буфер через `clipboard_set`, вставить Ctrl+V, OK | файл, который пишет zenity |
 | `simple_window_focus` | Два диалога «Форма А» (активна) и «Форма Б»: сфокусировать «Форму Б» через `window_focus`, заполнить и закрыть её, не тронув «Форму А» | результат «Формы Б» + «Форма А» пуста и открыта |
 | `simple_zenity_list` | Zenity `--list --radiolist`: выбрать в списке строку «Зелёный» (строки списка видны только в OCR) и нажать «ОК» | файл, который пишет zenity |
+| `simple_featherpad_saveas` | Featherpad: Ctrl+Shift+S, в Qt-диалоге «Сохранить как...» ввести имя `saveas_out.txt` (без пути) и нажать «Сохранить» | содержимое нового файла + исходник не изменён |
 
 Промпты — `tasks/*.md`; для Blender они содержат проверенные координаты окна
 2880×1800 (playbook). Условия прогона: `lib/run_task.sh` включает английскую
@@ -106,5 +109,16 @@ python3 bench/cu/run_bench.py summary       # сводка по results/*.json
   закрытия диалога звала `window_focus`/`computer_observe` на qterminal и
   повторяла батч); в промпт добавлено «окна нет в window_list — не зови
   window_focus/observe/screen_capture/bash и не повторяй батч».
+- `simple_featherpad_saveas`: ok=True, 35.5 с, 8 вызовов, 0 ошибок, 8/8 шагов;
+  `Ctrl+Shift+S` открыл Qt-диалог «Сохранить как...», AT-SPI (после
+  `QT_LINUX_ACCESSIBILITY_ALWAYS_ON=1`) отдал поле имени
+  `combo box "saveas_src.txt"` и кнопку «Сохранить» с точными центрами
+  (после починки `atspi_offset` для рамки с заголовком: kdotool даёт
+  1018×663 в (391,246), AT-SPI — клиентскую 1008×630), батч заменил имя на
+  `saveas_out.txt`, `wait_for_change` поймал закрытие диалога (72.6% пикселей
+  за 1223 мс). Первый прогон — 75.8 с/15 вызовов/3 ошибки: без сдвига окна
+  клик попадал в чужую строку списка файлов; после починки — 48.2 с/15
+  вызовов (модель после сохранения пыталась проверять файл через bash), в
+  промпт добавлено «содержимое уже сохранил редактор, не читай файл».
 
 Метрики надёжности будут накапливаться в `results/history.jsonl`.
