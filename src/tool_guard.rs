@@ -49,7 +49,7 @@ pub fn doom_loop_limit(name: &str) -> usize {
     }
     if matches!(
         name,
-        "screen_capture" | "window_list" | "computer_info" | "computer_observe"
+        "screen_capture" | "window_list" | "computer_info" | "computer_observe" | "clipboard_get"
     ) {
         12
     } else {
@@ -76,7 +76,7 @@ pub fn can_run_in_parallel(name: &str) -> bool {
         "file_read" | "file_exists" | "glob" | "grep" | "web_fetch" | "web_search"
             | "db_connections" | "todo_read" | "skill_list" | "skill_find"
             | "background_status" | "background_list" | "agent_status" | "agent_result"
-            | "window_list"
+            | "window_list" | "clipboard_get"
     )
 }
 

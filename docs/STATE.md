@@ -21,7 +21,7 @@ Cargo workspace:
 
 ```bash
 cargo build --release          # бинарник: target/release/hephaestus-rs (~22 МБ)
-cargo test --workspace         # 213 passed, 0 failed, 10 ignored (live-тесты)
+cargo test --workspace         # 216 passed, 0 failed, 10 ignored (live-тесты)
 ```
 
 Live-тесты (`tests/live.rs` в крейтах) требуют реального экрана/камеры/микрофона
@@ -75,7 +75,10 @@ Telegram-токен в сети не проходит (`api.telegram.org` нед
   (`RgbaFrame::changed_fraction`), таймаут — ошибка с диагностикой.
   Wait-шаги не требуют прежнего активного окна (`keep_focus` не checked:
   предыдущий клик мог штатно закрыть диалог);
-- `computer_info`, `window_list`, `window_focus`, `screen_list`, одиночные
+- `computer_info`, `window_list`, `window_focus`, `clipboard_get`/`clipboard_set`
+  (системный буфер через `wl-copy`/`wl-paste`), `app_launch` (запуск
+  GUI-приложения по desktop-id/имени через `setsid`, опционально
+  `wait_window` с фокусом), `screen_list`, одиночные
   `mouse_*`/`press_keys`/`type_text`;
 - `tool_guard`: doom-loop (идентичные вызовы в ходе), лимиты вызовов,
   выгрузка больших выводов на диск; ошибочный по существу вызов не блокирует
@@ -87,7 +90,9 @@ Telegram-токен в сети не проходит (`api.telegram.org` нед
 
 Скрипты стенда лежат в репозитории: `bench/cu/` (см. `bench/cu/README.md`).
 Задачи: B (Array + Subdivision + материал + ключевые кадры в Blender) и C
-(Array + красный материал), плюс простые задачи в обычных приложениях.
+(Array + красный материал), плюс 8 простых задач в обычных приложениях
+(zenity-формы/entry, Featherpad, `computer_observe`, `wait_for_change`/
+`wait_for_idle`, `clipboard_get`/`set`, `app_launch`, `window_focus`).
 Результат каждой задачи проверяется headless (файл Blender через `bpy`,
 содержимое файла текстового редактора и т.п.), а не со слов модели.
 
@@ -133,7 +138,8 @@ Telegram-токен в сети не проходит (`api.telegram.org` нед
 - `src/*.bak*` и `WIRING.diff` остаются на диске и игнорируются git (`*.bak*`);
   после стабилизации их можно перенести в архив вне репо.
 - `STATUS_RU.md` (август) устарел; актуальная сводка — этот файл.
-- Следующие шаги CU v2: живая проверка `wait_for_idle`, регрессия
-  `simple_zenity`/`simple_featherpad`, clipboard get/set, запуск
-  приложений/управление окнами, замкнутый цикл see→act→diff→verify,
-  playbook'и/навыки, расширение benchmark'а до 15–20 задач.
+- Следующие шаги CU v2: живая проверка `wait_for_idle` и clipboard/app_launch
+  уже пройдена (`simple_clipboard_idle`, `simple_clipboard_set`,
+  `simple_app_launch`, `simple_window_focus`); дальше — замкнутый цикл
+  see→act→diff→verify, playbook'и/навыки, расширение benchmark'а до 15–20
+  задач (сейчас 10).

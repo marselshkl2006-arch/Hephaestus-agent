@@ -26,6 +26,8 @@ pub mod search_tools;
 pub mod db_universal;
 pub mod vision_tools;
 pub mod computer_tools;
+pub mod clipboard_tools;
+pub mod app_tools;
 pub mod window_tools;
 pub mod services;
 
@@ -528,6 +530,20 @@ pub fn create_tools(env: ToolsEnv) -> SharedToolRegistry {
     registry.register(
         "window_focus",
         Arc::new(window_tools::WindowFocusTool::new(permissions.clone())),
+    );
+    // Буфер обмена (wl-clipboard): чтение/запись текста без ввода в окно.
+    registry.register(
+        "clipboard_get",
+        Arc::new(clipboard_tools::ClipboardGetTool::new(permissions.clone())),
+    );
+    registry.register(
+        "clipboard_set",
+        Arc::new(clipboard_tools::ClipboardSetTool::new(permissions.clone())),
+    );
+    // Запуск GUI-приложений (desktop-id или программа) с ожиданием окна.
+    registry.register(
+        "app_launch",
+        Arc::new(app_tools::AppLaunchTool::new(permissions.clone())),
     );
 
     registry.register("diagram", Arc::new(diagram_tool::DiagramTool::new()));

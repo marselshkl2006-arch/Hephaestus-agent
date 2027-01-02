@@ -124,6 +124,9 @@ cargo build --release --target x86_64-pc-windows-gnu   # нужен mingw-w64
 | `computer_batch` | детерминированный батч действий за один вызов | `steps` (`click`/`move`/`press`/`type`/`scroll`/`wait`/`wait_for_change`/`wait_for_idle`/`focus`), `expect_window`, `focus_first`, `keep_focus`, `delay_ms` |
 | `window_list` | активное окно и список окон (id, класс, заголовок) | — |
 | `window_focus` | сфокусировать окно по подстроке заголовка/класса | `title` |
+| `clipboard_get` | прочитать текст из системного буфера обмена (`wl-paste`) | — |
+| `clipboard_set` | записать текст в системный буфер обмена (`wl-copy`) | `text` |
+| `app_launch` | запустить GUI-приложение (desktop-id или программа), опционально дождаться окна `wait_window` и сфокусировать | `app`, `args`, `wait_window`, `timeout_ms`, `focus` |
 
 Первый вызов камеры/экрана/мыши/клавиатуры спросит разрешение (как
 удаление файла). Ответ «всегда» действует до конца сессии.

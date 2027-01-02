@@ -225,9 +225,25 @@ def check_blender_c():
 
 FP_FILE = Path("/tmp/opencode/bench/simple_fp.txt")
 FP_EXPECTED = "Hello Hephaestus 2027\nline two 42"
+LAUNCH_FILE = Path("/tmp/opencode/bench/launch_fp.txt")
+LAUNCH_EXPECTED = "Launched 2027"
 ZENITY_TITLE = "Анкета Гефеста"
 ZENITY_OUT = Path("/tmp/opencode/bench/form_out.txt")
 ZENITY_EXPECTED = "Hephaestus|Omsk-42"
+CLIP_TITLE = "Буфер Гефеста"
+CLIP_OUT = Path("/tmp/opencode/bench/clip_out.txt")
+CLIP_EXPECTED = "Clip-42"
+ENTRY_TITLE = "Код Гефеста"
+ENTRY_OUT = Path("/tmp/opencode/bench/entry_out.txt")
+ENTRY_EXPECTED = "NEW-777"
+CLIPSET_TITLE = "Буфер записи"
+CLIPSET_OUT = Path("/tmp/opencode/bench/clipset_out.txt")
+CLIPSET_EXPECTED = "Set-2027!"
+FORM_A_TITLE = "Форма А"
+FORM_B_TITLE = "Форма Б"
+FORM_A_OUT = Path("/tmp/opencode/bench/form_a.txt")
+FORM_B_OUT = Path("/tmp/opencode/bench/form_b.txt")
+FOCUS_EXPECTED = "Second 42"
 
 
 def check_featherpad():
@@ -239,12 +255,45 @@ def check_featherpad():
     return ok, {"got": got[:200], "expected": FP_EXPECTED}
 
 
+def check_launch():
+    if not LAUNCH_FILE.exists():
+        return False, "файл не существует"
+    raw = LAUNCH_FILE.read_text(encoding="utf-8", errors="replace").replace("\r\n", "\n")
+    got = raw.rstrip("\n")
+    ok = got == LAUNCH_EXPECTED
+    return ok, {"got": got[:200], "expected": LAUNCH_EXPECTED}
+
+
 def check_zenity():
     if not ZENITY_OUT.exists():
         return False, "диалог не записал результат (нажат OK?)"
     raw = ZENITY_OUT.read_text(encoding="utf-8", errors="replace").strip()
     ok = raw == ZENITY_EXPECTED
     return ok, {"got": raw[:200], "expected": ZENITY_EXPECTED}
+
+
+def check_clipboard_idle():
+    return check_text_value(CLIP_OUT, CLIP_EXPECTED)
+
+
+def check_text_value(path: Path, expected: str):
+    if not path.exists():
+        return False, "диалог не записал результат (нажат OK?)"
+    raw = path.read_text(encoding="utf-8", errors="replace").strip()
+    ok = raw == expected
+    return ok, {"got": raw[:200], "expected": expected}
+
+
+def check_window_focus():
+    ok_b, detail_b = check_text_value(FORM_B_OUT, FOCUS_EXPECTED)
+    a_raw = FORM_A_OUT.read_text(encoding="utf-8", errors="replace").strip() if FORM_A_OUT.exists() else None
+    a_open = bool(kdotool("search", "--name", FORM_A_TITLE).strip())
+    ok = ok_b and (a_raw in (None, "")) and a_open
+    return ok, {
+        "form_b": detail_b,
+        "form_a_got": a_raw,
+        "form_a_still_open": a_open,
+    }
 
 
 # ----------------------------------------------------------------------------
@@ -366,8 +415,172 @@ class ZenityObserveTask(ZenityTask):
     prompt = "simple_zenity_observe.md"
 
 
+class ClipboardIdleTask(Task):
+    """Текст лежит в системном буфере: его нужно прочитать clipboard_get и
+    ввести в поле, а после OK дождаться стабилизации экрана wait_for_idle."""
+
+    name = "simple_clipboard_idle"
+    title = "Zenity: вставить текст из буфера обмена + wait_for_idle"
+    prompt = "simple_clipboard_idle.md"
+    expect_window = CLIP_TITLE
+    app = "zenity"
+
+    def setup(self) -> bool:
+        kill_pattern(r"zenity --forms")
+        CLIP_OUT.parent.mkdir(parents=True, exist_ok=True)
+        if CLIP_OUT.exists():
+            CLIP_OUT.unlink()
+        sh(["bash", "-c", f"printf %s '{CLIP_EXPECTED}' | wl-copy >/dev/null 2>&1"])
+        cmd = (
+            f"exec zenity --forms --title='{CLIP_TITLE}' --text='Вставьте текст из буфера' "
+            "--add-entry='Текст' "
+            f"> '{CLIP_OUT}' 2>/dev/null"
+        )
+        launch_bg(["bash", "-c", cmd], "simple_clipboard_idle_app.log")
+        return activate_window(self.expect_window)
+
+    def check(self):
+        return check_clipboard_idle()
+
+    def cleanup(self):
+        kill_pattern(r"zenity --forms")
+
+
+class AppLaunchTask(Task):
+    """Приложение изначально не открыто: его нужно запустить через app_launch
+    с ожиданием окна, затем отредактировать и сохранить файл."""
+
+    name = "simple_app_launch"
+    title = "Featherpad: запустить приложение через app_launch и сохранить файл"
+    prompt = "simple_app_launch.md"
+    expect_window = ""
+    app = "featherpad"
+
+    def setup(self) -> bool:
+        kill_pattern(r"featherpad /tmp/opencode/bench/launch_fp\.txt")
+        LAUNCH_FILE.parent.mkdir(parents=True, exist_ok=True)
+        LAUNCH_FILE.write_text("old launch\n", encoding="utf-8")
+        time.sleep(0.4)
+        return True
+
+    def check(self):
+        return check_launch()
+
+    def cleanup(self):
+        kill_pattern(r"featherpad /tmp/opencode/bench/launch_fp\.txt")
+
+
+class ZenityEntryTask(Task):
+    """Zenity --entry с предзаполненным OLD-000: его надо заменить через Ctrl+A."""
+
+    name = "simple_zenity_entry"
+    title = "Zenity: заменить предзаполненный текст в поле и подтвердить"
+    prompt = "simple_zenity_entry.md"
+    expect_window = ENTRY_TITLE
+    app = "zenity"
+
+    def setup(self) -> bool:
+        kill_pattern(r"zenity --")
+        ENTRY_OUT.parent.mkdir(parents=True, exist_ok=True)
+        if ENTRY_OUT.exists():
+            ENTRY_OUT.unlink()
+        cmd = (
+            f"exec zenity --entry --title='{ENTRY_TITLE}' --text='Введите новый код' "
+            f"--entry-text='OLD-000' > '{ENTRY_OUT}' 2>/dev/null"
+        )
+        launch_bg(["bash", "-c", cmd], "simple_zenity_entry_app.log")
+        ok = activate_window(self.expect_window)
+        time.sleep(0.4)
+        return ok
+
+    def check(self):
+        return check_text_value(ENTRY_OUT, ENTRY_EXPECTED)
+
+    def cleanup(self):
+        kill_pattern(r"zenity --")
+
+
+class ClipboardSetTask(Task):
+    """Текст нужно положить в буфер через clipboard_set и вставить Ctrl+V."""
+
+    name = "simple_clipboard_set"
+    title = "Zenity: записать текст в буфер обмена и вставить Ctrl+V"
+    prompt = "simple_clipboard_set.md"
+    expect_window = CLIPSET_TITLE
+    app = "zenity"
+
+    def setup(self) -> bool:
+        kill_pattern(r"zenity --")
+        CLIPSET_OUT.parent.mkdir(parents=True, exist_ok=True)
+        if CLIPSET_OUT.exists():
+            CLIPSET_OUT.unlink()
+        cmd = (
+            f"exec zenity --forms --title='{CLIPSET_TITLE}' --text='Вставьте текст из буфера' "
+            "--add-entry='Текст' "
+            f"> '{CLIPSET_OUT}' 2>/dev/null"
+        )
+        launch_bg(["bash", "-c", cmd], "simple_clipboard_set_app.log")
+        return activate_window(self.expect_window)
+
+    def check(self):
+        return check_text_value(CLIPSET_OUT, CLIPSET_EXPECTED)
+
+    def cleanup(self):
+        kill_pattern(r"zenity --")
+
+
+class WindowFocusTask(Task):
+    """Два диалога: активна «Форма А», работать нужно в «Форме Б»."""
+
+    name = "simple_window_focus"
+    title = "Zenity: переключиться на другое окно (window_focus) и заполнить его"
+    prompt = "simple_window_focus.md"
+    expect_window = FORM_A_TITLE
+    app = "zenity"
+
+    def setup(self) -> bool:
+        kill_pattern(r"zenity --")
+        FORM_A_OUT.parent.mkdir(parents=True, exist_ok=True)
+        for p in (FORM_A_OUT, FORM_B_OUT):
+            if p.exists():
+                p.unlink()
+        cmd_b = (
+            f"exec zenity --forms --title='{FORM_B_TITLE}' --text='Введите текст' "
+            "--add-entry='Текст' "
+            f"> '{FORM_B_OUT}' 2>/dev/null"
+        )
+        cmd_a = (
+            f"exec zenity --forms --title='{FORM_A_TITLE}' --text='Введите текст' "
+            "--add-entry='Текст' "
+            f"> '{FORM_A_OUT}' 2>/dev/null"
+        )
+        launch_bg(["bash", "-c", cmd_b], "simple_window_focus_b.log")
+        if not activate_window(FORM_B_TITLE):
+            return False
+        launch_bg(["bash", "-c", cmd_a], "simple_window_focus_a.log")
+        return activate_window(FORM_A_TITLE)
+
+    def check(self):
+        return check_window_focus()
+
+    def cleanup(self):
+        kill_pattern(r"zenity --")
+
+
 TASKS = {
-    t.name: t for t in [BlenderB(), BlenderC(), FeatherpadTask(), ZenityTask(), ZenityObserveTask()]
+    t.name: t
+    for t in [
+        BlenderB(),
+        BlenderC(),
+        FeatherpadTask(),
+        ZenityTask(),
+        ZenityObserveTask(),
+        ClipboardIdleTask(),
+        AppLaunchTask(),
+        ZenityEntryTask(),
+        ClipboardSetTask(),
+        WindowFocusTask(),
+    ]
 }
 
 

@@ -35,12 +35,18 @@ python3 bench/cu/run_bench.py summary       # сводка по results/*.json
 | `simple_featherpad` | Featherpad: заменить текст файла на две заданные строки и сохранить | содержимое файла |
 | `simple_zenity` | Zenity-форма: заполнить «Имя»/«Город» и нажать OK | файл, который пишет zenity |
 | `simple_zenity_observe` | То же, но координаты не даны: их нужно взять из `computer_observe` (AT-SPI + OCR), в конце батча `wait_for_change` | файл, который пишет zenity |
+| `simple_clipboard_idle` | Zenity-форма: текст лежит в системном буфере, его нужно прочитать `clipboard_get` и ввести в поле; после OK — `wait_for_idle` | файл, который пишет zenity |
+| `simple_app_launch` | Featherpad изначально закрыт: запустить через `app_launch` (desktop-id + `wait_window`), заменить текст файла на `Launched 2027`, Ctrl+S | содержимое файла |
+| `simple_zenity_entry` | Zenity `--entry` с предзаполненным `OLD-000`: заменить на `NEW-777` (Ctrl+A) и подтвердить | файл, который пишет zenity |
+| `simple_clipboard_set` | Zenity-форма: записать `Set-2027!` в буфер через `clipboard_set`, вставить Ctrl+V, OK | файл, который пишет zenity |
+| `simple_window_focus` | Два диалога «Форма А» (активна) и «Форма Б»: сфокусировать «Форму Б» через `window_focus`, заполнить и закрыть её, не тронув «Форму А» | результат «Формы Б» + «Форма А» пуста и открыта |
 
 Промпты — `tasks/*.md`; для Blender они содержат проверенные координаты окна
 2880×1800 (playbook). Условия прогона: `lib/run_task.sh` включает английскую
 раскладку и возвращает прежнюю на выходе, ограничивает инструменты белым
 списком CU (без `bash`/файловых инструментов; в списке есть
-`computer_observe` — структурированная карта экрана AT-SPI+OCR и
+`computer_observe` — структурированная карта экрана AT-SPI+OCR,
+`clipboard_get`/`clipboard_set`, `app_launch` и
 `wait_for_change`/`wait_for_idle` в `computer_batch`), считает `since_rowid` в
 `~/.hephaestus/state.db` и собирает метрики (`lib/metrics.py`): вызовы,
 ошибки, спланированные/выполненные шаги батчей, длительности.
@@ -74,5 +80,22 @@ python3 bench/cu/run_bench.py summary       # сводка по results/*.json
   После фикса аккордов (`["ctrl+a"]` и `["a","Control"]` в массиве `keys`
   разбираются как один аккорд, модификаторы нажимаются первыми) модель
   проходит задачу с первого батча.
+- `simple_clipboard_idle`: ok=True, 20.8 с, 4 вызова, 0 ошибок, 6/6 шагов;
+  `clipboard_get` вернул `Clip-42` за 18 мс, `wait_for_idle` дождался
+  стабильности после закрытия диалога: «экран стабилен 400 мс (последнее
+  изменение 0.05% пикселей, допуск 0.10%) — всего 2966 мс, кадров 3».
+- `simple_app_launch`: ok=True, 26.8 с, 6 вызовов, 0 ошибок, 8/8 шагов;
+  `app_launch` запустил Featherpad по desktop-id `featherpad` с файлом в
+  `args`, дождался окна `launch_fp` и сфокусировал его за 1.7 с.
+- `simple_zenity_entry`: ok=True, 17.8 с, 2 вызова, 0 ошибок, 6/6 шагов;
+  Ctrl+A заменил предзаполненный `OLD-000` на `NEW-777`, Enter закрыл диалог.
+- `simple_clipboard_set`: ok=True, 17.8 с, 4 вызова, 0 ошибок, 6/6 шагов
+  (после уточнения промпта); `clipboard_set` + Ctrl+V вставили `Set-2027!`.
+  Первый прогон был 116 с/15 вызовов: диалог уже закрылся, а модель пошла
+  искать его через `window_focus`; в промпте добавлено явное «окна нет в
+  window_list — не зови window_focus/observe».
+- `simple_window_focus`: ok=True, 19.9 с, 5 вызовов, 0 ошибок, 6/6 шагов;
+  фокус переведён с активной «Формы А» на «Форму Б», заполнена и закрыта
+  только «Форма Б», «Форма А» осталась открытой и пустой.
 
 Метрики надёжности будут накапливаться в `results/history.jsonl`.

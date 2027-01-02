@@ -48,7 +48,7 @@ if [ -n "$expect_win" ] && [ -x "$KDOTOOL" ]; then
   echo "focus ok: $active"
 fi
 
-wl="${CU_WHITELIST:-screen_capture,screen_list,computer_batch,computer_info,window_list,window_focus,computer_observe}"
+wl="${CU_WHITELIST:-screen_capture,screen_list,computer_batch,computer_info,window_list,window_focus,computer_observe,clipboard_get,clipboard_set,app_launch}"
 prompt=$(cat "$prompt_file")
 log="$LOGDIR/$name.log"
 rm -f "$log"
